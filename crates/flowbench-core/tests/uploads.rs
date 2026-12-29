@@ -101,3 +101,124 @@ fn stages_uploaded_images_including_paths_with_spaces_and_ignores_outside_paths(
             .contains(&format!("![in-code](<{}>)", img1_path.display()))
     );
 }
+
+#[test]
+fn extracts_referenced_upload_names_across_markdown_links_raw_urls_and_ignores_outside_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uploads = tmp
+        .path()
+        .join("Application Support")
+        .join("FlowBench")
+        .join("uploads");
+    let nested = uploads.join("sub");
+    let outside = tmp.path().join("secret.png");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(&outside, TINY_PNG).unwrap();
+
+    let img1 = build_stored_image_name(Some("login-error.png"), "png");
+    let img2 = build_stored_image_name(Some("console.webp"), "webp");
+    let img3 = build_stored_image_name(Some("linked.jpg"), "jpg");
+    let img4 = build_stored_image_name(Some("inline.gif"), "gif");
+    let img5 = build_stored_image_name(Some("fenced.png"), "png");
+    let nested_img = build_stored_image_name(Some("nested.png"), "png");
+
+    let img1_path = uploads.join(&img1);
+    let img3_encoded = format!(
+        "file://{}",
+        uploads
+            .join(&img3)
+            .to_string_lossy()
+            .replace(' ', "%20")
+    );
+    let body = format!(
+        "![shot](<{}>)\n\
+         ![api](/api/v1/uploads/{}?token=abc#frag)\n\
+         [see]({})\n\
+         <img src=\"/api/v1/uploads/{}\">\n\
+         ```\n![fenced](<{}>)\n```\n\
+         ![outside](<{}>)\n\
+         ![traversal](<{}/../secret.png>)\n\
+         ![nested](<{}>)\n\
+         ![remote](https://example.com/a.png)",
+        img1_path.display(),
+        img2,
+        img3_encoded,
+        img4,
+        uploads.join(&img5).display(),
+        outside.display(),
+        uploads.display(),
+        nested.join(&nested_img).display(),
+    );
+
+    let names = extract_referenced_upload_names(&body, &uploads);
+    assert!(names.contains(&img1), "missing img1: {names:?}");
+    assert!(names.contains(&img2), "missing img2: {names:?}");
+    assert!(names.contains(&img3), "missing img3: {names:?}");
+    assert!(names.contains(&img4), "missing img4: {names:?}");
+    assert!(names.contains(&img5), "missing img5: {names:?}");
+    assert!(!names.contains(&nested_img), "nested subdir must be ignored");
+    assert!(!names.contains("secret.png"), "outside file must be ignored");
+    assert_eq!(names.len(), 5, "unexpected names: {names:?}");
+}
+
+#[test]
+fn remove_uploaded_image_if_safe_deletes_regular_files_and_refuses_symlinks_and_traversals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uploads = tmp.path().join("uploads");
+    let outside = tmp.path().join("outside.png");
+    fs::create_dir_all(&uploads).unwrap();
+    fs::write(&outside, TINY_PNG).unwrap();
+
+    let canonical_uploads = fs::canonicalize(&uploads).unwrap();
+
+    let valid_name = build_stored_image_name(Some("ok.png"), "png");
+    let valid_path = uploads.join(&valid_name);
+    fs::write(&valid_path, TINY_PNG).unwrap();
+
+    // Deletes valid regular file and reports reclaimed bytes.
+    let reclaimed =
+        remove_uploaded_image_if_safe(&uploads, Some(&canonical_uploads), &valid_name).unwrap();
+    assert_eq!(reclaimed, Some(TINY_PNG.len() as u64));
+    assert!(!valid_path.exists());
+
+    // Missing file is a clean no-op.
+    assert_eq!(
+        remove_uploaded_image_if_safe(&uploads, Some(&canonical_uploads), &valid_name).unwrap(),
+        None
+    );
+
+    // Rejects traversal / hidden / unsupported filenames.
+    assert_eq!(
+        remove_uploaded_image_if_safe(&uploads, Some(&canonical_uploads), "../outside.png").unwrap(),
+        None
+    );
+    assert_eq!(
+        remove_uploaded_image_if_safe(&uploads, Some(&canonical_uploads), ".DS_Store").unwrap(),
+        None
+    );
+    assert!(outside.exists());
+
+    // Refuses to remove a directory even if named like an image.
+    let dir_name = build_stored_image_name(Some("dir.png"), "png");
+    let dir_path = uploads.join(&dir_name);
+    fs::create_dir_all(&dir_path).unwrap();
+    assert_eq!(
+        remove_uploaded_image_if_safe(&uploads, Some(&canonical_uploads), &dir_name).unwrap(),
+        None
+    );
+    assert!(dir_path.is_dir());
+
+    // Refuses to delete symlinks (and never touches their outside target).
+    #[cfg(unix)]
+    {
+        let link_name = build_stored_image_name(Some("link.png"), "png");
+        let link_path = uploads.join(&link_name);
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        assert_eq!(
+            remove_uploaded_image_if_safe(&uploads, Some(&canonical_uploads), &link_name).unwrap(),
+            None
+        );
+        assert!(link_path.symlink_metadata().is_ok());
+        assert!(outside.exists());
+    }
+}

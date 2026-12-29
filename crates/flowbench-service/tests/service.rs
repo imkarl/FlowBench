@@ -60,3 +60,56 @@ fn renders_safe_macos_notification_script() {
     assert!(script.contains("display notification \"第一行 第二行 \\\"测试\\\" \\\\path\""));
     assert!(!script.contains('\n'));
 }
+
+#[test]
+fn set_autostart_toggles_service_file_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = FlowBenchPaths::resolve(Some(dir.path()));
+    let spec = ServiceSpec {
+        daemon_binary: PathBuf::from("/usr/local/bin/flowbenchd"),
+        paths,
+        custom_home: Some(dir.path().to_path_buf()),
+        sanitized_path: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string(),
+    };
+    let service_file = dir
+        .path()
+        .join("autostart")
+        .join("dev.flowbench.flowbenchd.plist");
+
+    let initial = service_status_at(&spec, Some(&service_file)).unwrap();
+    assert!(!initial.installed);
+    assert!(!initial.autostart_enabled);
+    assert_eq!(initial.service_file, service_file.to_string_lossy());
+
+    let enabled = set_autostart_at(&spec, true, Some(&service_file)).unwrap();
+    assert!(enabled.installed);
+    assert!(enabled.autostart_enabled);
+    assert!(service_file.exists());
+    let written = fs::read_to_string(&service_file).unwrap();
+    assert!(written.contains("/usr/local/bin/flowbenchd"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("plutil")
+            .args(["-lint", &service_file.to_string_lossy()])
+            .output()
+            .expect("run plutil -lint");
+        assert!(out.status.success());
+    }
+
+    let disabled = set_autostart_at(&spec, false, Some(&service_file)).unwrap();
+    assert!(!disabled.installed);
+    assert!(!disabled.autostart_enabled);
+    assert!(!service_file.exists());
+
+    // Disabling again when already absent stays idempotent.
+    let disabled_again = set_autostart_at(&spec, false, Some(&service_file)).unwrap();
+    assert!(!disabled_again.autostart_enabled);
+    assert!(!service_file.exists());
+
+    // Re-enabling recreates the service definition cleanly.
+    let reenabled = set_autostart_at(&spec, true, Some(&service_file)).unwrap();
+    assert!(reenabled.installed);
+    assert!(reenabled.autostart_enabled);
+    assert!(service_file.exists());
+}

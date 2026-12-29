@@ -935,3 +935,69 @@ fn archives_and_unarchives_completed_items_with_filtering_guards_and_legacy_migr
     assert_eq!(retried.status, WorkItemStatus::Queued);
     assert_eq!(store.count_archived_work_items().unwrap(), 0);
 }
+
+#[test]
+fn list_all_work_item_bodies_includes_active_and_archived_and_excludes_empty_or_deleted() {
+    let store = Store::open_in_memory().unwrap();
+    let repo = sample_repo(&store);
+
+    let active = store
+        .create_problem_work_item(
+            CreateProblemInput {
+                repo_id: repo.id.clone(),
+                title: "Active".to_string(),
+                body: "![a](/api/v1/uploads/01A_active.png)".to_string(),
+                author: "local".to_string(),
+                labels: vec![],
+            },
+            WorkItemStatus::Queued,
+            "Queued",
+        )
+        .unwrap();
+    let archived = store
+        .create_problem_work_item(
+            CreateProblemInput {
+                repo_id: repo.id.clone(),
+                title: "Archived".to_string(),
+                body: "![b](/api/v1/uploads/01B_archived.png)".to_string(),
+                author: "local".to_string(),
+                labels: vec![],
+            },
+            WorkItemStatus::Queued,
+            "Queued",
+        )
+        .unwrap();
+    store
+        .update_work_item_delivery(&archived.id, WorkItemStatus::Completed, None, None, "done")
+        .unwrap();
+    store.mark_work_item_archived(&archived.id).unwrap();
+
+    let (empty, _) = store
+        .upsert_discovered_issue(
+            UpsertIssueInput {
+                repo_id: repo.id.clone(),
+                external_number: 999,
+                title: "Empty body issue".to_string(),
+                body: String::new(),
+                author: "octocat".to_string(),
+                assignees: vec![],
+                labels: vec![],
+                html_url: "https://github.com/octocat/demo/issues/999".to_string(),
+                source_state: "open".to_string(),
+                source_updated_at: Utc::now().to_rfc3339(),
+            },
+            WorkItemStatus::Queued,
+            "Queued",
+        )
+        .unwrap();
+
+    let bodies = store.list_all_work_item_bodies().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies.contains(&active.body));
+    assert!(bodies.contains(&archived.body));
+
+    store.delete_work_item(&active.id).unwrap();
+    store.delete_work_item(&empty.id).unwrap();
+    let remaining = store.list_all_work_item_bodies().unwrap();
+    assert_eq!(remaining, vec![archived.body]);
+}

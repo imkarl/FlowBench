@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { BlockerDecisionPanel } from '../../src/components/BlockerDecisionPanel';
 import { DiffViewer } from '../../src/components/DiffViewer';
+import { ImagePreviewModal } from '../../src/components/ImagePreviewModal';
 import { ProxyConfigEditor } from '../../src/components/ProxyConfigEditor';
 import { ResumeActions } from '../../src/components/ResumeActions';
 import { StreamLogViewer } from '../../src/components/StreamLogViewer';
@@ -212,5 +213,99 @@ describe('Workbench Components', () => {
       post_comment: true,
       comment_body: '请使用最新测试构建复测并回传日志',
     });
+  });
+
+  it('fits images to the fixed preview stage and handles Safari gesture and keyboard zoom in ImagePreviewModal', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    const OriginalRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallbacks.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as typeof ResizeObserver;
+
+    try {
+      render(
+        <ImagePreviewModal
+          images={[
+            {
+              id: 'img-1',
+              src: '/api/v1/uploads/small.png',
+              alt: '小图示例',
+              isLocalUpload: true,
+            },
+          ]}
+          activeIndex={0}
+          onSelectIndex={vi.fn()}
+          onClose={onClose}
+        />,
+      );
+
+      const dialog = screen.getByRole('dialog', { name: '小图示例' });
+      // Single image hides navigation arrows and index counter.
+      expect(within(dialog).queryByRole('button', { name: '上一张' })).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole('button', { name: '下一张' })).not.toBeInTheDocument();
+      expect(within(dialog).queryByText('1 / 1')).not.toBeInTheDocument();
+
+      const stage = within(dialog).getByTestId('image-preview-stage');
+      vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 1000,
+        bottom: 600,
+        width: 1000,
+        height: 600,
+        toJSON: () => ({}),
+      });
+      act(() => {
+        for (const cb of resizeCallbacks) {
+          cb([], {} as ResizeObserver);
+        }
+      });
+
+      const img = within(dialog).getByRole('img', { name: '小图示例' });
+      Object.defineProperty(img, 'naturalWidth', { value: 200, configurable: true });
+      Object.defineProperty(img, 'naturalHeight', { value: 100, configurable: true });
+      fireEvent.load(img);
+
+      // Small 200x100 image scales up cleanly to fill the 1000x600 preview stage without cropping.
+      expect(img).toHaveStyle({ width: '1000px', height: '500px' });
+
+      // Safari trackpad pinch gesture (gesturestart / gesturechange / gestureend)
+      const gestureStart = new Event('gesturestart', { bubbles: true, cancelable: true });
+      Object.assign(gestureStart, { scale: 1, clientX: 500, clientY: 300 });
+      fireEvent(stage, gestureStart);
+      expect(gestureStart.defaultPrevented).toBe(true);
+
+      const gestureChange = new Event('gesturechange', { bubbles: true, cancelable: true });
+      Object.assign(gestureChange, { scale: 1.8, clientX: 500, clientY: 300 });
+      fireEvent(stage, gestureChange);
+      expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('180%');
+
+      const gestureEnd = new Event('gestureend', { bubbles: true, cancelable: true });
+      Object.assign(gestureEnd, { scale: 1.8 });
+      fireEvent(stage, gestureEnd);
+
+      // Keyboard zoom shortcuts (+, -, 0)
+      await user.keyboard('0');
+      expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+      await user.keyboard('+');
+      expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('125%');
+      await user.keyboard('-');
+      expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+
+      await user.click(within(dialog).getByRole('button', { name: '关闭图片预览' }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.ResizeObserver = OriginalRO;
+    }
   });
 });

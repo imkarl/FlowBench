@@ -31,7 +31,7 @@ use flowbench_git::verify_local_repo;
 use flowbench_github::{probe_gh_status, verify_webhook_signature};
 use flowbench_orchestrator::{DeliverRequest, OrchestratorError, SseClientGuard};
 use flowbench_service::{
-    ServiceSpec, install_service, open_terminal_with_command, service_status, uninstall_service,
+    ServiceSpec, open_terminal_with_command, service_status_at, set_autostart_at,
 };
 use flowbench_store::{
     ArchivedFilter, NotificationFilter, StoreError, UpsertIssueInput, WorkItemFilter,
@@ -381,7 +381,7 @@ async fn get_doctor(State(state): State<AppState>) -> ApiResult<Value> {
     );
     let system_proxy = detect_system_proxy().redacted();
     let service_spec = ServiceSpec::discover(Some(&state.paths.home_dir), None);
-    let service = service_status(&service_spec).ok();
+    let service = service_status_at(&service_spec, state.service_file_override.as_deref()).ok();
     let journal_mode = state.store.journal_mode().unwrap_or_default();
 
     Ok(Json(json!({
@@ -1521,7 +1521,8 @@ async fn get_system_proxy() -> ApiResult<Value> {
 
 async fn get_service_autostart(State(state): State<AppState>) -> ApiResult<Value> {
     let spec = ServiceSpec::discover(Some(&state.paths.home_dir), None);
-    let st = service_status(&spec).map_err(|e| ApiError::internal(e.to_string()))?;
+    let st = service_status_at(&spec, state.service_file_override.as_deref())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(serde_json::to_value(st).unwrap_or(json!({}))))
 }
 
@@ -1535,12 +1536,8 @@ async fn set_service_autostart(
     Json(req): Json<AutostartToggleRequest>,
 ) -> ApiResult<Value> {
     let spec = ServiceSpec::discover(Some(&state.paths.home_dir), None);
-    let st = if req.enabled {
-        install_service(&spec)
-    } else {
-        uninstall_service(&spec)
-    }
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let st = set_autostart_at(&spec, req.enabled, state.service_file_override.as_deref())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(serde_json::to_value(st).unwrap_or(json!({}))))
 }
 

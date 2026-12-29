@@ -9,6 +9,7 @@ import {
   resolveUploadedImageUrl,
 } from '../../src/utils/markdownImages';
 import { pageNumbers, parsePage, parsePageSize } from '../../src/utils/pagination';
+import { DONE_STATUSES, groupOf, isDoneStatus, STATUS_META } from '../../src/utils/workItem';
 import { workspaceSummary } from '../../src/utils/workspace';
 import type { WorkItemStatus, WorkspaceResourceState } from '../../src/types';
 
@@ -190,5 +191,17 @@ describe('workspaceSummary', () => {
       label,
       tone,
     });
+  });
+});
+
+describe('DONE_STATUSES', () => {
+  it('matches every WorkItemStatus grouped under done', () => {
+    const allStatuses = Object.keys(STATUS_META) as WorkItemStatus[];
+    const groupedAsDone = allStatuses.filter((status) => groupOf(status) === 'done');
+
+    expect([...DONE_STATUSES].sort()).toEqual([...groupedAsDone].sort());
+    for (const status of allStatuses) {
+      expect(isDoneStatus(status)).toBe(groupOf(status) === 'done');
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -528,6 +528,295 @@ describe('WorkItemDetailPage', () => {
       expect(screen.queryByRole('link', { name: '已归档' })).not.toBeInTheDocument();
     });
     expect(screen.getByRole('button', { name: '归档' })).toBeInTheDocument();
+
+    vi.unstubAllGlobals();
+  });
+
+  it('opens overview images in a fixed-size preview modal with switching and zoom controls', async () => {
+    resetEventStreamHub();
+    const user = userEvent.setup();
+    let fetchCount = 0;
+
+    const overviewDetail = {
+      work_item: {
+        id: 'repo1#problem-9',
+        source_kind: 'problem',
+        repo_id: 'repo1',
+        external_number: 9,
+        title: '概览图片预览交互测试',
+        body: [
+          '第一张截图：',
+          '![首屏异常](/Users/demo/FlowBench/uploads/01_first.png)',
+          '',
+          '第二张截图：',
+          '![远程参考图](https://example.com/remote-ref.png)',
+        ].join('\n'),
+        author: 'local',
+        assignees: [],
+        labels: [],
+        html_url: '',
+        source_state: 'open',
+        source_updated_at: '2026-12-29T00:00:00Z',
+        status: 'awaiting_approval',
+        current_stage: 'deliver',
+        overall_progress: 100,
+        status_summary: '等待审批',
+        open_blocker_count: 0,
+        fix_loop_count: 0,
+        total_input_tokens: 100,
+        total_output_tokens: 50,
+        total_cost_usd: 0.01,
+        created_at: '2026-12-29T00:00:00Z',
+        updated_at: '2026-12-29T00:00:00Z',
+      },
+      repository: {
+        id: 'repo1',
+        owner: 'octocat',
+        name: 'demo',
+        github_url: 'https://github.com/octocat/demo',
+        local_repo_path: '/tmp/demo',
+        default_branch: 'main',
+        enabled: true,
+        poll_interval_secs: 60,
+        issue_filter_query: '',
+        initial_sync_mode: 'manual_pick',
+        delivery_policy: {
+          auto_push: false,
+          auto_draft_pr: false,
+          auto_comment_analysis: false,
+        },
+        created_at: '2026-12-29T00:00:00Z',
+        updated_at: '2026-12-29T00:00:00Z',
+      },
+      stage_runs: [
+        {
+          id: 'run-analysis-1',
+          work_item_id: 'repo1#problem-9',
+          stage: 'analysis',
+          attempt: 1,
+          agent_kind: 'claude',
+          thinking_level: 'high',
+          status: 'succeeded',
+          cost_usd: 0.01,
+          cli_command_redacted: '',
+          handoff_json: {
+            root_cause: '定位到渲染问题：\n![根因截图](/Users/demo/FlowBench/uploads/02_cause.png)',
+          },
+          started_at: '2026-12-29T00:00:00Z',
+          finished_at: '2026-12-29T00:01:00Z',
+        },
+      ],
+      blockers: [],
+      checkpoints: [],
+      integration: null,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/diff')) {
+        return new Response(
+          JSON.stringify({
+            branch_name: 'main',
+            base_commit_sha: 'a',
+            head_commit_sha: 'b',
+            diff_text: '',
+            files: [],
+            total_additions: 0,
+            total_deletions: 0,
+            untracked_files: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      fetchCount += 1;
+      return new Response(JSON.stringify(overviewDetail), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal(
+      'EventSource',
+      class {
+        addEventListener() {}
+        close() {}
+      },
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/work-items/repo1%23problem-9']}>
+            <Routes>
+              <Route path="/work-items/:id" element={<WorkItemDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    const sourceCard = await screen.findByRole('region', { name: '问题描述' });
+    const firstTrigger = within(sourceCard).getByRole('button', { name: '预览图片：首屏异常' });
+    // Local upload is rendered as an in-window preview button, not a target="_blank" link.
+    expect(firstTrigger.closest('a')).toBeNull();
+
+    // Remote image stays an external link until loaded, then joins the overview preview gallery.
+    expect(within(sourceCard).getByRole('link', { name: /查看图片：远程参考图/ })).toHaveAttribute(
+      'target',
+      '_blank',
+    );
+    const remoteHiddenImg = sourceCard.querySelector('img[src="https://example.com/remote-ref.png"]');
+    expect(remoteHiddenImg).not.toBeNull();
+    fireEvent.load(remoteHiddenImg!);
+    expect(
+      within(sourceCard).getByRole('button', { name: '预览图片：远程参考图' }),
+    ).toBeInTheDocument();
+
+    // Click the first image in Overview -> opens in-window fixed-size preview modal at 1 / 3.
+    await user.click(firstTrigger);
+    const dialog = screen.getByRole('dialog', { name: '首屏异常' });
+    expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByText('1 / 3')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '上一张' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: '下一张' })).toBeEnabled();
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+
+    const previewImg = within(dialog).getByRole('img', { name: '首屏异常' });
+    expect(previewImg).toHaveAttribute('src', '/api/v1/uploads/01_first.png');
+
+    // Simulate stage geometry & small image intrinsic size to verify fill-to-stage fit calculation.
+    const stage = within(dialog).getByTestId('image-preview-stage');
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 1000,
+      bottom: 600,
+      width: 1000,
+      height: 600,
+      toJSON: () => ({}),
+    });
+    Object.defineProperty(previewImg, 'naturalWidth', { value: 200, configurable: true });
+    Object.defineProperty(previewImg, 'naturalHeight', { value: 100, configurable: true });
+    fireEvent.load(previewImg);
+    // Double-click zooms in from 100% to 200% and toggles back to 100%.
+    await user.dblClick(previewImg);
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('200%');
+    await user.dblClick(previewImg);
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+
+    // Zoom buttons in bottom-right corner support zooming out to <= 50% and up to >= 300%.
+    const zoomOutBtn = within(dialog).getByRole('button', { name: '缩小' });
+    const zoomInBtn = within(dialog).getByRole('button', { name: '放大' });
+    const resetBtn = within(dialog).getByRole('button', { name: '重置缩放' });
+
+    await user.click(zoomOutBtn);
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('75%');
+    await user.click(zoomOutBtn);
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('50%');
+    await user.click(zoomOutBtn);
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('25%');
+    expect(zoomOutBtn).toBeDisabled();
+
+    await user.click(resetBtn);
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+
+    // Click zoom-in past 300% up to 500%.
+    for (const expected of ['125%', '150%', '200%', '250%', '300%', '400%', '500%']) {
+      await user.click(zoomInBtn);
+      expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent(expected);
+    }
+    expect(zoomInBtn).toBeDisabled();
+
+    // Reset back to 100% before testing wheel & trackpad pinch.
+    await user.click(within(dialog).getByTestId('image-preview-zoom-ratio'));
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+
+    // Mouse wheel up zooms in and prevents default page scroll.
+    const wheelInEvent = new WheelEvent('wheel', {
+      deltaY: -100,
+      ctrlKey: false,
+      clientX: 500,
+      clientY: 300,
+      bubbles: true,
+      cancelable: true,
+    });
+    stage.dispatchEvent(wheelInEvent);
+    expect(wheelInEvent.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      const pct = Number.parseInt(
+        within(dialog).getByTestId('image-preview-zoom-ratio').textContent ?? '100',
+        10,
+      );
+      expect(pct).toBeGreaterThan(100);
+    });
+
+    // Trackpad two-finger pinch (wheel + ctrlKey) zooms out and prevents browser page zoom.
+    const pinchOutEvent = new WheelEvent('wheel', {
+      deltaY: 45,
+      ctrlKey: true,
+      clientX: 500,
+      clientY: 300,
+      bubbles: true,
+      cancelable: true,
+    });
+    stage.dispatchEvent(pinchOutEvent);
+    expect(pinchOutEvent.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      const pct = Number.parseInt(
+        within(dialog).getByTestId('image-preview-zoom-ratio').textContent ?? '100',
+        10,
+      );
+      expect(pct).toBeLessThan(100);
+    });
+
+    // Background query refetch while modal is open keeps modal open and preserves zoom/index.
+    const zoomBeforeRefetch = within(dialog).getByTestId('image-preview-zoom-ratio').textContent;
+    const prevFetchCount = fetchCount;
+    await qc.invalidateQueries({ queryKey: ['work-item', 'repo1#problem-9'] });
+    await waitFor(() => expect(fetchCount).toBeGreaterThan(prevFetchCount));
+    expect(screen.getByRole('dialog', { name: '首屏异常' })).toBeInTheDocument();
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent(
+      zoomBeforeRefetch!,
+    );
+
+    // Switch right via button: 1 / 3 -> 2 / 3 (remote image in SourceCard), zoom resets to 100%.
+    await user.click(within(dialog).getByRole('button', { name: '下一张' }));
+    expect(screen.getByRole('dialog', { name: '远程参考图' })).toBeInTheDocument();
+    expect(within(dialog).getByText('2 / 3')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('image-preview-zoom-ratio')).toHaveTextContent('100%');
+    expect(within(dialog).getByRole('img', { name: '远程参考图' })).toHaveAttribute(
+      'src',
+      'https://example.com/remote-ref.png',
+    );
+
+    // Switch right via keyboard ArrowRight: 2 / 3 -> 3 / 3 (image in RootCauseCard).
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('dialog', { name: '根因截图' })).toBeInTheDocument();
+    expect(within(dialog).getByText('3 / 3')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '下一张' })).toBeDisabled();
+    expect(within(dialog).getByRole('img', { name: '根因截图' })).toHaveAttribute(
+      'src',
+      '/api/v1/uploads/02_cause.png',
+    );
+
+    // Switch left via keyboard ArrowLeft: 3 / 3 -> 2 / 3.
+    await user.keyboard('{ArrowLeft}');
+    expect(within(dialog).getByText('2 / 3')).toBeInTheDocument();
+
+    // Press Escape to close the preview modal.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Opening directly from RootCauseCard starts at 3 / 3 and closes on backdrop click.
+    const rootCauseCard = screen.getByRole('region', { name: '问题根因' });
+    await user.click(within(rootCauseCard).getByRole('button', { name: '预览图片：根因截图' }));
+    expect(screen.getByRole('dialog', { name: '根因截图' })).toBeInTheDocument();
+    expect(screen.getByText('3 / 3')).toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByTestId('image-preview-backdrop'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     vi.unstubAllGlobals();
   });

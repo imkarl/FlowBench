@@ -641,4 +641,95 @@ describe('SettingsPage and ReposPage', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it('toggles autostart using autostart_enabled independently of installed state', async () => {
+    const user = userEvent.setup();
+    let autostartEnabled = true;
+    const togglePayloads: boolean[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/v1/settings/server')) {
+        return new Response(
+          JSON.stringify({
+            host: '127.0.0.1',
+            port: 1024,
+            base_url: 'http://127.0.0.1:1024',
+            requires_auth: false,
+            config_file: '/tmp/config.toml',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/service/autostart') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { enabled: boolean };
+        togglePayloads.push(body.enabled);
+        autostartEnabled = body.enabled;
+        return new Response(
+          JSON.stringify({
+            platform: 'linux',
+            label: 'dev.flowbench.flowbenchd',
+            installed: true,
+            running: true,
+            autostart_enabled: autostartEnabled,
+            service_file: '/tmp/flowbenchd.service',
+            log_file: '/tmp/daemon.log',
+            daemon_binary: '/usr/local/bin/flowbenchd',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/service/autostart')) {
+        return new Response(
+          JSON.stringify({
+            platform: 'linux',
+            label: 'dev.flowbench.flowbenchd',
+            installed: true,
+            running: true,
+            autostart_enabled: autostartEnabled,
+            service_file: '/tmp/flowbenchd.service',
+            log_file: '/tmp/daemon.log',
+            daemon_binary: '/usr/local/bin/flowbenchd',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/settings#section-server']}>
+            <SettingsPage />
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    const autostartSwitch = await screen.findByRole('switch', { name: '开机自启' });
+    await waitFor(() => {
+      expect(autostartSwitch).toHaveAttribute('aria-checked', 'true');
+    });
+
+    await user.click(autostartSwitch);
+    await waitFor(() => {
+      expect(autostartSwitch).toHaveAttribute('aria-checked', 'false');
+    });
+    expect(await screen.findByText('已关闭开机自启')).toBeInTheDocument();
+
+    await user.click(autostartSwitch);
+    await waitFor(() => {
+      expect(autostartSwitch).toHaveAttribute('aria-checked', 'true');
+    });
+    expect(await screen.findByText('已开启开机自启')).toBeInTheDocument();
+    expect(togglePayloads).toEqual([false, true]);
+
+    vi.unstubAllGlobals();
+  });
 });

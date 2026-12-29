@@ -13,6 +13,7 @@ import {
   Search,
   TriangleAlert,
   X,
+  type LucideIcon,
 } from 'lucide-react';
 import { api } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -30,13 +31,17 @@ import { DEFAULT_PAGE_SIZE, parsePage, parsePageSize } from '../utils/pagination
 import {
   canCancel,
   canPause,
+  DONE_STATUSES,
   groupOf,
+  isDoneStatus,
   STATUS_META,
   WORK_ITEM_GROUPS,
+  type DoneStatus,
   type WorkItemGroup,
 } from '../utils/workItem';
 
 type View = 'all' | WorkItemGroup | 'archived';
+type DoneStatusFilter = 'all' | DoneStatus;
 type SchedulerConfirmAction = 'pause' | 'resume' | 'cancel';
 
 const GROUP_RANK = new Map(WORK_ITEM_GROUPS.map((group, i) => [group.id, i] as const));
@@ -46,14 +51,20 @@ function parseView(raw: string | null): View {
   return WORK_ITEM_GROUPS.find((group) => group.id === raw)?.id ?? 'all';
 }
 
+function parseDoneStatus(raw: string | null): DoneStatusFilter {
+  return DONE_STATUSES.find((status) => status === raw) ?? 'all';
+}
+
 export function DashboardPage() {
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
   const { openNewTask } = useNewTask();
 
-  // View, search and page live in the URL, so returning from a task restores the same list.
+  // View, status filter, search and page live in the URL, so returning from a task restores the same list.
   const [params, setParams] = useSearchParams();
   const view = parseView(params.get('view'));
+  const doneStatus: DoneStatusFilter =
+    view === 'done' ? parseDoneStatus(params.get('status')) : 'all';
   const search = params.get('q') ?? '';
   const setParam = (key: string, value: string) =>
     setParams(
@@ -61,6 +72,7 @@ export function DashboardPage() {
         const next = new URLSearchParams(prev);
         if (value) next.set(key, value);
         else next.delete(key);
+        if (key === 'view' && value !== 'done') next.delete('status');
         // Any other change makes a different list, which starts at its first page.
         if (key !== 'page') next.delete('page');
         return next;
@@ -105,6 +117,14 @@ export function DashboardPage() {
     return byGroup;
   }, [openItems]);
 
+  const doneStatusCounts = useMemo(() => {
+    const byStatus: Record<DoneStatus, number> = { completed: 0, delivered: 0, cancelled: 0 };
+    for (const item of openItems) {
+      if (isDoneStatus(item.status)) byStatus[item.status] += 1;
+    }
+    return byStatus;
+  }, [openItems]);
+
   const query = view === 'archived' ? archived : active;
   const listed = useMemo(() => {
     const rank = (item: WorkItem) => GROUP_RANK.get(groupOf(item.status)) ?? 0;
@@ -113,7 +133,11 @@ export function DashboardPage() {
         ? (archived.data?.work_items ?? [])
         : view === 'all'
           ? [...openItems].sort((a, b) => rank(a) - rank(b))
-          : openItems.filter((item) => groupOf(item.status) === view);
+          : openItems.filter(
+              (item) =>
+                groupOf(item.status) === view &&
+                (view !== 'done' || doneStatus === 'all' || item.status === doneStatus),
+            );
     const q = search.trim().toLowerCase();
     if (!q) return source;
     return source.filter((item) =>
@@ -130,7 +154,7 @@ export function DashboardPage() {
         .toLowerCase()
         .includes(q),
     );
-  }, [view, archived.data, openItems, search, repoNames]);
+  }, [view, doneStatus, archived.data, openItems, search, repoNames]);
 
   const pageSize = parsePageSize(params.get('size'));
   const page = parsePage(params.get('page'), Math.max(1, Math.ceil(listed.length / pageSize)));
@@ -210,15 +234,33 @@ export function DashboardPage() {
       return (
         <EmptyState
           icon={Search}
-          title={`没有匹配“${search.trim()}”的任务`}
+          title={
+            doneStatus !== 'all'
+              ? `没有匹配“${search.trim()}”的${STATUS_META[doneStatus].label}任务`
+              : `没有匹配“${search.trim()}”的任务`
+          }
           action={
-            <button
-              type="button"
-              onClick={() => setParam('q', '')}
-              className="fb-btn-secondary"
-            >
-              清除搜索
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setParam('q', '')}
+                className="fb-btn-secondary"
+              >
+                清除搜索
+              </button>
+              {doneStatus !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearSelection();
+                    setParam('status', '');
+                  }}
+                  className="fb-btn-ghost"
+                >
+                  查看全部已结束
+                </button>
+              )}
+            </>
           }
         />
       );
@@ -228,6 +270,29 @@ export function DashboardPage() {
         <EmptyState icon={Archive} title="还没有归档任务">
           已完成或已交付的任务可以归档，不再占用任务列表。
         </EmptyState>
+      );
+    }
+    if (view === 'done' && doneStatus !== 'all') {
+      const meta = STATUS_META[doneStatus];
+      return (
+        <EmptyState
+          icon={meta.icon}
+          title={`没有${meta.label}的任务`}
+          action={
+            counts.done > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  clearSelection();
+                  setParam('status', '');
+                }}
+                className="fb-btn-secondary"
+              >
+                查看全部已结束
+              </button>
+            ) : undefined
+          }
+        />
       );
     }
     if (view !== 'all') {
@@ -336,6 +401,65 @@ export function DashboardPage() {
           />
         </div>
       </div>
+
+      {view === 'done' && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-faint">状态</span>
+          <div
+            role="group"
+            aria-label="已结束状态筛选"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {(
+              [
+                { id: 'all', label: '全部', count: counts.done },
+                ...DONE_STATUSES.map((status) => ({
+                  id: status,
+                  label: STATUS_META[status].label,
+                  count: doneStatusCounts[status],
+                  icon: STATUS_META[status].icon,
+                })),
+              ] as Array<{
+                id: DoneStatusFilter;
+                label: string;
+                count: number;
+                icon?: LucideIcon;
+              }>
+            ).map((option) => {
+              const isSelected = option.id === doneStatus;
+              const Icon = option.icon;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => {
+                    if (option.id === doneStatus) return;
+                    clearSelection();
+                    setParam('status', option.id === 'all' ? '' : option.id);
+                  }}
+                  className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors ${
+                    isSelected
+                      ? 'border-line-strong bg-raised text-fg'
+                      : 'border-line text-muted hover:border-line-strong hover:text-fg'
+                  }`}
+                >
+                  {Icon && (
+                    <Icon
+                      aria-hidden
+                      className={`h-3.5 w-3.5 ${isSelected ? 'text-fg' : 'text-faint'}`}
+                    />
+                  )}
+                  {option.label}
+                  {option.count > 0 && (
+                    <span className="tabular-nums text-faint">{option.count}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {schedulerPaused && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/30 bg-warn/[0.06] py-2 pl-4 pr-2 text-[13px]">

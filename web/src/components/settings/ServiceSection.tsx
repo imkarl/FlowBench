@@ -75,7 +75,7 @@ export function ServiceSection() {
     onSuccess: (status) => {
       queryClient.setQueryData(['autostart'], status);
       void queryClient.invalidateQueries({ queryKey: ['doctor'] });
-      pushToast('success', status.installed ? '已开启开机自启' : '已关闭开机自启');
+      pushToast('success', status.autostart_enabled ? '已开启开机自启' : '已关闭开机自启');
     },
     onError: (e: Error) => pushToast('error', '操作失败', e.message),
   });
@@ -142,7 +142,7 @@ export function ServiceSection() {
         <SettingRow title="开机自启" description="登录后自动在后台运行">
           <Switch
             label="开机自启"
-            checked={autostart?.installed ?? false}
+            checked={autostart?.autostart_enabled ?? false}
             disabled={!autostart || autostartMut.isPending}
             onChange={(next) => autostartMut.mutate(next)}
           />

@@ -803,6 +803,19 @@ impl Store {
         Ok(count.max(0) as usize)
     }
 
+    /// Returns all non-empty `body` strings across every work item in SQLite (both active and
+    /// archived), used for uploaded-image reachability scanning and orphan GC.
+    pub fn list_all_work_item_bodies(&self) -> StoreResult<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT body FROM work_items WHERE body <> ''")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_queued_work_items(&self) -> StoreResult<Vec<WorkItem>> {
         let conn = self.lock();
         let sql = format!(

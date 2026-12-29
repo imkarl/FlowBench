@@ -53,6 +53,13 @@ export const WORK_ITEM_GROUPS: Array<{ id: WorkItemGroup; label: string }> = [
   { id: 'done', label: '已结束' },
 ];
 
+export const DONE_STATUSES = ['completed', 'delivered', 'cancelled'] as const;
+export type DoneStatus = (typeof DONE_STATUSES)[number];
+
+export function isDoneStatus(status: WorkItemStatus): status is DoneStatus {
+  return (DONE_STATUSES as readonly WorkItemStatus[]).includes(status);
+}
+
 const RUNNING: WorkItemStatus[] = [
   'preparing',
   'analyzing',

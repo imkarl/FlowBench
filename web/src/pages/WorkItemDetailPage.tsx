@@ -23,6 +23,7 @@ import { CopyButton } from '../components/CopyButton';
 import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { DeliveryPanel, type DeliverPayload } from '../components/DeliveryPanel';
 import { DiffViewer } from '../components/DiffViewer';
+import { ImagePreviewProvider } from '../components/ImagePreviewProvider';
 import { Menu } from '../components/Menu';
 import { ResumeActions } from '../components/ResumeActions';
 import { SourceBadge } from '../components/SourceBadge';
@@ -328,12 +329,12 @@ function TaskDetail({
           </div>
 
           {tab === 'overview' && (
-            <>
+            <ImagePreviewProvider>
               <SourceCard item={item} />
               <RootCauseCard runs={stageRuns} onOpenRuns={openRuns} />
               <SolutionCard runs={stageRuns} onOpenRuns={openRuns} />
               <ResultCard runs={stageRuns} />
-            </>
+            </ImagePreviewProvider>
           )}
 
           {tab === 'changes' && <DiffViewer diff={diff} isLoading={diffLoading} />}

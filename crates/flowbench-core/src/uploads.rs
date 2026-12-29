@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 /// Maximum allowed upload size for a single pasted/dropped image (20 MiB).
@@ -12,6 +15,10 @@ pub const UPLOAD_API_PREFIX: &str = "/api/v1/uploads/";
 
 /// Worktree-relative directory where uploaded task images are staged for sandboxed agents.
 pub const WORKTREE_ATTACHMENTS_REL_DIR: &str = ".flowbench/attachments";
+
+/// Default minimum age an unreferenced file in `uploads/` must reach before scheduled
+/// orphan image GC removes it, protecting images pasted in an open task editor draft.
+pub const DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedImageFormat {
@@ -165,43 +172,102 @@ pub struct PreparedPromptAttachments {
     pub attachments: Vec<StagedAttachment>,
 }
 
-/// Resolves a Markdown image destination to a verified stored upload inside `uploads_dir`.
-/// Returns `None` for external URLs or any path outside `uploads_dir`.
-fn resolve_uploaded_image(dest: &str, uploads_dir: &Path) -> Option<(String, PathBuf)> {
+/// Summary of an uploaded-image reclamation or scheduled orphan GC pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadGcReport {
+    pub scanned_files: usize,
+    pub referenced_files: usize,
+    pub deleted_files: Vec<String>,
+    pub skipped_recent_files: usize,
+    pub skipped_non_upload_entries: usize,
+    pub reclaimed_bytes: u64,
+    pub errors: Vec<String>,
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn path_matches_uploads_dir(
+    candidate_path: &Path,
+    uploads_dir: &Path,
+    canonical_uploads: Option<&Path>,
+) -> Option<String> {
+    let leaf = candidate_path.file_name().and_then(|s| s.to_str())?;
+    if !is_valid_stored_image_name(leaf) {
+        return None;
+    }
+    let parent = candidate_path.parent()?;
+    let same_dir = parent == uploads_dir
+        || canonical_uploads.is_some_and(|cu| parent == cu)
+        || match (fs::canonicalize(parent).ok(), canonical_uploads) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    if same_dir {
+        Some(leaf.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolves a Markdown destination to a validated FlowBench upload filename inside `uploads_dir`,
+/// without requiring the file to currently exist on disk.
+fn resolve_uploaded_image_name(
+    dest: &str,
+    uploads_dir: &Path,
+    canonical_uploads: Option<&Path>,
+) -> Option<String> {
     let trimmed = dest.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let candidate_name = if let Some(rest) = trimmed.strip_prefix(UPLOAD_API_PREFIX) {
+    if let Some(rest) = trimmed.strip_prefix(UPLOAD_API_PREFIX) {
         let leaf = rest.split(['?', '#']).next().unwrap_or("");
-        if is_valid_stored_image_name(leaf) {
-            Some(leaf.to_string())
-        } else {
-            None
-        }
-    } else {
-        let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        let path = Path::new(without_scheme);
-        let leaf = path.file_name().and_then(|s| s.to_str())?;
-        if !is_valid_stored_image_name(leaf) {
-            return None;
-        }
-        let parent = path.parent()?;
-        let same_dir = parent == uploads_dir
-            || match (fs::canonicalize(parent), fs::canonicalize(uploads_dir)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            };
-        if same_dir {
-            Some(leaf.to_string())
-        } else {
-            None
-        }
-    }?;
+        return is_valid_stored_image_name(leaf).then(|| leaf.to_string());
+    }
+
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    if let Some(name) =
+        path_matches_uploads_dir(Path::new(without_scheme), uploads_dir, canonical_uploads)
+    {
+        return Some(name);
+    }
+
+    if let Some(decoded) = percent_decode_path(without_scheme) {
+        return path_matches_uploads_dir(Path::new(&decoded), uploads_dir, canonical_uploads);
+    }
+
+    None
+}
+
+/// Resolves a Markdown image destination to a verified stored upload inside `uploads_dir`.
+/// Returns `None` for external URLs or any path outside `uploads_dir`.
+fn resolve_uploaded_image(dest: &str, uploads_dir: &Path) -> Option<(String, PathBuf)> {
+    let canonical_uploads = fs::canonicalize(uploads_dir).ok()?;
+    let candidate_name =
+        resolve_uploaded_image_name(dest, uploads_dir, Some(canonical_uploads.as_path()))?;
 
     let expected = uploads_dir.join(&candidate_name);
-    let canonical_uploads = fs::canonicalize(uploads_dir).ok()?;
     let canonical_file = fs::canonicalize(&expected).ok()?;
     if canonical_file.parent() != Some(canonical_uploads.as_path()) || !canonical_file.is_file() {
         return None;
@@ -227,9 +293,18 @@ fn parse_markdown_image_at(input: &str, start: usize) -> Option<ParsedImageSpan>
     if bytes.get(start) != Some(&b'!') || bytes.get(start + 1) != Some(&b'[') {
         return None;
     }
+    parse_markdown_bracket_destination(input, start + 1)
+}
 
-    // Scan alt text `[...]` (single-line; allow escaped `\]`).
-    let mut i = start + 2;
+/// Attempts to parse a Markdown `[label](dest)` destination starting at `bracket_start` (`[`).
+fn parse_markdown_bracket_destination(input: &str, bracket_start: usize) -> Option<ParsedImageSpan> {
+    let bytes = input.as_bytes();
+    if bytes.get(bracket_start) != Some(&b'[') {
+        return None;
+    }
+
+    // Scan alt/label text `[...]` (single-line; allow escaped `\]`).
+    let mut i = bracket_start + 1;
     let mut found_bracket = false;
     while i < bytes.len() {
         match bytes[i] {
@@ -328,6 +403,174 @@ fn parse_markdown_image_at(input: &str, start: usize) -> Option<ParsedImageSpan>
         dest,
         end: cursor + 1,
     })
+}
+
+fn scan_prefix_upload_tokens(text: &str, prefix: &str, out: &mut HashSet<String>) {
+    if prefix.is_empty() {
+        return;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = text[search_from..].find(prefix) {
+        let start = search_from + rel_idx + prefix.len();
+        let rest = &text[start..];
+        let token_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .count();
+        let next_byte = rest.as_bytes().get(token_len).copied();
+        let followed_by_path_sep = matches!(next_byte, Some(b'/' | b'\\'));
+        if token_len > 0 && !followed_by_path_sep {
+            let candidate = &rest[..token_len];
+            if is_valid_stored_image_name(candidate) {
+                out.insert(candidate.to_string());
+            }
+        }
+        search_from = start;
+    }
+}
+
+/// Scans `body` for all validated FlowBench upload filenames referenced inside `uploads_dir`,
+/// covering Markdown images/links (`![alt](dest)`, `[text](dest)`), raw `/api/v1/uploads/<name>`
+/// URLs, and raw `<uploads_dir>/<name>` paths (including `file://` and percent-encoded paths).
+///
+/// Conservatively scans fenced code blocks as well so GC never reclaims a referenced filename.
+pub fn extract_referenced_upload_names_with_canonical(
+    body: &str,
+    uploads_dir: &Path,
+    canonical_uploads: Option<&Path>,
+) -> HashSet<String> {
+    let mut referenced = HashSet::new();
+    if body.is_empty() {
+        return referenced;
+    }
+
+    // 1. Parse Markdown images `![...](dest)` and links `[...](dest)` line-by-line.
+    for raw_line in body.split_inclusive('\n') {
+        let mut cursor = 0usize;
+        while cursor < raw_line.len() {
+            let Some(rel_bracket) = raw_line[cursor..].find('[') else {
+                break;
+            };
+            let bracket = cursor + rel_bracket;
+            if let Some(span) = parse_markdown_bracket_destination(raw_line, bracket) {
+                if let Some(name) =
+                    resolve_uploaded_image_name(&span.dest, uploads_dir, canonical_uploads)
+                {
+                    referenced.insert(name);
+                }
+                cursor = span.end;
+            } else {
+                cursor = bracket + 1;
+            }
+        }
+    }
+
+    // 2. Also capture raw `/api/v1/uploads/<name>` and `<uploads_dir>/<name>` references
+    //    (e.g. HTML `<img>` tags or bare paths/URLs pasted directly in text).
+    scan_prefix_upload_tokens(body, UPLOAD_API_PREFIX, &mut referenced);
+
+    let mut dir_prefixes: Vec<String> = Vec::with_capacity(4);
+    let mut push_dir_prefix = |dir: &Path| {
+        let s = dir.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return;
+        }
+        let with_slash = format!("{trimmed}/");
+        if !dir_prefixes.contains(&with_slash) {
+            dir_prefixes.push(with_slash);
+        }
+        #[cfg(windows)]
+        {
+            let with_backslash = format!("{trimmed}\\");
+            if !dir_prefixes.contains(&with_backslash) {
+                dir_prefixes.push(with_backslash);
+            }
+        }
+    };
+    push_dir_prefix(uploads_dir);
+    if let Some(cu) = canonical_uploads {
+        push_dir_prefix(cu);
+    }
+    for prefix in &dir_prefixes {
+        scan_prefix_upload_tokens(body, prefix, &mut referenced);
+    }
+
+    referenced
+}
+
+/// Convenience wrapper around [`extract_referenced_upload_names_with_canonical`] that resolves
+/// the canonical path of `uploads_dir` once per call.
+pub fn extract_referenced_upload_names(body: &str, uploads_dir: &Path) -> HashSet<String> {
+    let canonical_uploads = fs::canonicalize(uploads_dir).ok();
+    extract_referenced_upload_names_with_canonical(
+        body,
+        uploads_dir,
+        canonical_uploads.as_deref(),
+    )
+}
+
+/// Determines the age of a stored upload file for orphan-GC grace-period checks.
+/// Uses filesystem modification time first, falling back to creation time or the ULID
+/// timestamp embedded in `<ULID>_<stem>.<ext>`. Returns `Duration::ZERO` on future clock skew.
+pub fn upload_file_age(path: &Path, stored_name: &str, now: SystemTime) -> Option<Duration> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if let Ok(mtime) = meta.modified() {
+        return Some(now.duration_since(mtime).unwrap_or(Duration::ZERO));
+    }
+    if let Ok(ctime) = meta.created() {
+        return Some(now.duration_since(ctime).unwrap_or(Duration::ZERO));
+    }
+    let ulid_part = stored_name.split('_').next()?;
+    let ulid = Ulid::from_string(ulid_part).ok()?;
+    let created_ms = ulid.timestamp_ms();
+    let created_time = UNIX_EPOCH + Duration::from_millis(created_ms);
+    Some(now.duration_since(created_time).unwrap_or(Duration::ZERO))
+}
+
+/// Safely removes a single stored upload file inside `uploads_dir`.
+///
+/// Safety invariants:
+/// - Rejects any filename failing [`is_valid_stored_image_name`].
+/// - Refuses to remove directories or symlinks (never follows a symlink outside `uploads_dir`).
+/// - Verifies the canonical file parent matches `canonical_uploads`.
+/// - Treats `NotFound` as a no-op (`Ok(None)`).
+///
+/// Returns `Ok(Some(bytes_reclaimed))` when a file was deleted, or `Ok(None)` when skipped/missing.
+pub fn remove_uploaded_image_if_safe(
+    uploads_dir: &Path,
+    canonical_uploads: Option<&Path>,
+    stored_name: &str,
+) -> std::io::Result<Option<u64>> {
+    if !is_valid_stored_image_name(stored_name) {
+        return Ok(None);
+    }
+    let candidate = uploads_dir.join(stored_name);
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let Some(canonical_root) = canonical_uploads else {
+        return Ok(None);
+    };
+    let canonical_file = match fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if canonical_file.parent() != Some(canonical_root) {
+        return Ok(None);
+    }
+    let bytes = meta.len();
+    match fs::remove_file(&candidate) {
+        Ok(()) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Scans `body` for Markdown images pointing at FlowBench uploads in `uploads_dir`,

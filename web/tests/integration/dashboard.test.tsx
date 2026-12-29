@@ -1006,4 +1006,173 @@ describe('DashboardPage', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it('filters done tab items by status (completed, delivered, cancelled) with URL sync and search/pagination integration', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('scrollTo', vi.fn());
+
+    const makeItem = (
+      num: number,
+      title: string,
+      status: WorkItem['status'],
+    ): WorkItem => ({
+      id: `repo1#${num}`,
+      source_kind: 'github_issue',
+      repo_id: 'repo1',
+      external_number: num,
+      title,
+      body: `Body ${num}`,
+      author: 'octocat',
+      assignees: [],
+      labels: [],
+      html_url: `https://github.com/octocat/demo/issues/${num}`,
+      source_state: 'open',
+      source_updated_at: '2026-12-29T00:00:00Z',
+      status,
+      overall_progress: status === 'cancelled' ? 20 : 100,
+      status_summary: '',
+      open_blocker_count: 0,
+      fix_loop_count: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_cost_usd: 0,
+      created_at: '2026-12-29T00:00:00Z',
+      updated_at: '2026-12-29T00:00:00Z',
+    });
+
+    let items: WorkItem[] = [
+      makeItem(1, '编码中任务', 'implementing'),
+      ...Array.from({ length: 11 }, (_, i) => makeItem(10 + i, `已完成任务 ${i + 1}`, 'completed')),
+      makeItem(30, '已交付 PR 任务', 'delivered'),
+      makeItem(40, '已取消任务 A', 'cancelled'),
+      makeItem(41, '已取消任务 B', 'cancelled'),
+    ];
+    let batchDeletedIds: string[] | null = null;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/work-items/batch-delete') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { ids: string[] };
+        batchDeletedIds = body.ids;
+        items = items.filter((i) => !body.ids.includes(i.id));
+        return new Response(
+          JSON.stringify({ deleted_ids: body.ids, not_found_ids: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/work-items')) {
+        return new Response(
+          JSON.stringify({ work_items: items, archived_count: 0, scheduler_paused: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ repositories: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/?view=done&status=cancelled']}>
+            <DashboardPage />
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Direct navigation with ?view=done&status=cancelled restores the cancelled filter
+    expect(await screen.findByText('已取消任务 A')).toBeInTheDocument();
+    expect(screen.getByText('已取消任务 B')).toBeInTheDocument();
+    expect(screen.queryByText('已完成任务 1')).not.toBeInTheDocument();
+    expect(screen.queryByText('已交付 PR 任务')).not.toBeInTheDocument();
+    expect(screen.queryByText('编码中任务')).not.toBeInTheDocument();
+
+    const filterGroup = screen.getByRole('group', { name: '已结束状态筛选' });
+    expect(within(filterGroup).getByRole('button', { name: '全部 14' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(within(filterGroup).getByRole('button', { name: '已完成 11' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(within(filterGroup).getByRole('button', { name: '已交付 1' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    expect(within(filterGroup).getByRole('button', { name: '已取消 2' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // 2. Search combines with the active status filter and offers reset actions when empty
+    const searchInput = screen.getByLabelText('筛选任务');
+    await user.type(searchInput, 'PR');
+    expect(screen.getByText('没有匹配“PR”的已取消任务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '查看全部已结束' }));
+    expect(screen.getByText('已交付 PR 任务')).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: '全部 14' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await user.click(screen.getByRole('button', { name: '清除搜索' }));
+
+    // 3. Switch to 已完成, paginate to page 2 (10 per page), then switching status resets to page 1
+    await user.click(within(filterGroup).getByRole('button', { name: '已完成 11' }));
+    expect(screen.getByText('已完成任务 1')).toBeInTheDocument();
+    expect(screen.queryByText('已取消任务 A')).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('每页条数'), '10');
+    await user.click(screen.getByLabelText('下一页'));
+    expect(screen.getByText('已完成任务 11')).toBeInTheDocument();
+    expect(screen.queryByText('已完成任务 1')).not.toBeInTheDocument();
+
+    // Selecting an item then switching status filter clears selection and resets page to 1
+    await user.click(screen.getByLabelText('选择任务 #20 已完成任务 11'));
+    expect(screen.getByRole('toolbar', { name: '批量操作' })).toBeInTheDocument();
+    await user.click(within(filterGroup).getByRole('button', { name: '已取消 2' }));
+    expect(screen.queryByRole('toolbar', { name: '批量操作' })).not.toBeInTheDocument();
+    expect(screen.getByText('已取消任务 A')).toBeInTheDocument();
+    expect(screen.getByText('已取消任务 B')).toBeInTheDocument();
+
+    // 4. Batch delete all filtered cancelled items and verify empty state for that status
+    await user.click(screen.getByLabelText('选择任务 #40 已取消任务 A'));
+    await user.click(screen.getByRole('button', { name: '全选' }));
+    await user.click(screen.getByRole('button', { name: '删除' }));
+    await user.click(screen.getByRole('button', { name: '确认删除' }));
+    await waitFor(() => {
+      expect(batchDeletedIds).toEqual(['repo1#40', 'repo1#41']);
+    });
+    expect(await screen.findByText('没有已取消的任务')).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: '已取消' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // 5. Clicking 查看全部已结束 recovers all remaining ended items
+    await user.click(screen.getByRole('button', { name: '查看全部已结束' }));
+    expect(screen.getByText('已完成任务 1')).toBeInTheDocument();
+
+    // 6. Leaving 已结束 tab hides the status filter and resets it on return
+    await user.click(within(filterGroup).getByRole('button', { name: '已交付 1' }));
+    expect(screen.getByText('已交付 PR 任务')).toBeInTheDocument();
+    expect(screen.queryByText('已完成任务 1')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '进行中 1' }));
+    expect(screen.queryByRole('group', { name: '已结束状态筛选' })).not.toBeInTheDocument();
+    expect(screen.getByText('编码中任务')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '已结束 12' }));
+    const reopenedFilterGroup = screen.getByRole('group', { name: '已结束状态筛选' });
+    expect(within(reopenedFilterGroup).getByRole('button', { name: '全部 12' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByText('已完成任务 1')).toBeInTheDocument();
+
+    vi.unstubAllGlobals();
+  });
 });

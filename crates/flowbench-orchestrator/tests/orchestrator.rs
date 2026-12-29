@@ -1,19 +1,23 @@
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::Utc;
+use chrono::{FixedOffset, TimeZone, Utc};
 use flowbench_core::{
     AgentKind, BlockerCategory, BlockerDecisionInput, BlockerSeverity, BlockerSpec,
-    CreateProblemRequest, CreateRepositoryRequest, DeliveryPolicy, FlowBenchPaths, InitialSyncMode,
-    Notification, NotificationKind, PermissionMode, PipelineConfig, PipelineStageConfig,
-    ResumeTarget, SessionStrategy, StageAgentSpec, StageKind, StageRunStatus,
-    SubmitDecisionsRequest, ThinkingLevel, WaitExternalRequest, WorkItem, WorkItemStatus, new_id,
+    CreateProblemRequest, CreateRepositoryRequest, DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD,
+    DeliveryPolicy, FlowBenchPaths, InitialSyncMode, Notification, NotificationKind,
+    PermissionMode, PipelineConfig, PipelineStageConfig, ResumeTarget, SessionStrategy,
+    StageAgentSpec, StageKind, StageRunStatus, SubmitDecisionsRequest, ThinkingLevel,
+    WaitExternalRequest, WorkItem, WorkItemStatus, build_stored_image_name, new_id,
 };
 use flowbench_git::ensure_worktree_for_source;
 use flowbench_github::GitHubClient;
-use flowbench_orchestrator::{DeliverAction, DeliverRequest, Orchestrator, OrchestratorError};
+use flowbench_orchestrator::{
+    DeliverAction, DeliverRequest, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE, Orchestrator,
+    OrchestratorError, next_daily_run_at,
+};
 use flowbench_store::{NewStageRun, Store, StoreError, UpsertIssueInput};
 use flowbench_testkit::git::create_temp_git_repo;
 use flowbench_testkit::scripts::{test_pipeline_with_fake_agent, write_fake_agent_script};
@@ -2823,5 +2827,338 @@ async fn delete_work_item_stages_immediately_cleans_branch_and_trash_in_backgrou
     assert!(
         branch_gone,
         "background delete cleanup did not finish removing branch and .trash"
+    );
+}
+
+#[tokio::test]
+async fn delete_work_item_and_batch_delete_reclaim_unreferenced_uploads_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let paths = FlowBenchPaths::resolve(Some(&dir.path().join("Application Support/FlowBench")));
+    paths.ensure_dirs().unwrap();
+
+    let store = Store::open(&paths.db_file).unwrap();
+    store.set_scheduler_paused(true).unwrap();
+
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "octocat".to_string(),
+            name: "upload-reclaim-demo".to_string(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().to_string(),
+            default_branch: "main".to_string(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 300,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.to_string(),
+            initial_sync_mode: InitialSyncMode::ImportAll,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths.clone(),
+        GitHubClient::new("http://127.0.0.1:9"),
+    );
+
+    let uploads = paths.uploads_dir();
+    let tiny_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+    let img_only_a = build_stored_image_name(Some("only-a.png"), "png");
+    let img_shared_active = build_stored_image_name(Some("shared-active.png"), "png");
+    let img_shared_archived = build_stored_image_name(Some("shared-archived.png"), "png");
+    let img_batch_shared = build_stored_image_name(Some("batch-shared.png"), "png");
+
+    for name in [
+        &img_only_a,
+        &img_shared_active,
+        &img_shared_archived,
+        &img_batch_shared,
+    ] {
+        fs::write(uploads.join(name), tiny_png).unwrap();
+    }
+
+    let only_a_abs = fs::canonicalize(uploads.join(&img_only_a)).unwrap();
+    let batch_abs = fs::canonicalize(uploads.join(&img_batch_shared)).unwrap();
+
+    let task_a = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Task A".to_string()),
+            description: format!(
+                "![a](<{}>)\n![shared-active](/api/v1/uploads/{})\n![shared-archived](/api/v1/uploads/{})",
+                only_a_abs.display(),
+                img_shared_active,
+                img_shared_archived,
+            ),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    let task_b = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Task B".to_string()),
+            description: format!("Still needs ![shared-active](/api/v1/uploads/{img_shared_active})"),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    let task_c = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Task C (archived)".to_string()),
+            description: format!(
+                "Archived task keeps ![shared-archived](/api/v1/uploads/{img_shared_archived})"
+            ),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+    store
+        .update_work_item_delivery(&task_c.id, WorkItemStatus::Completed, None, None, "done")
+        .unwrap();
+    store.mark_work_item_archived(&task_c.id).unwrap();
+
+    let task_d = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Task D".to_string()),
+            description: format!("![batch](<{}>)", batch_abs.display()),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+    let task_e = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Task E".to_string()),
+            description: format!("![batch](/api/v1/uploads/{img_batch_shared})"),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Deleting Task A removes only its exclusive image while keeping images still referenced
+    //    by active Task B and archived Task C.
+    orch.delete_work_item(&task_a.id).await.unwrap();
+    for _ in 0..100 {
+        if !uploads.join(&img_only_a).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !uploads.join(&img_only_a).exists(),
+        "exclusive image of deleted task should be reclaimed"
+    );
+    assert!(
+        uploads.join(&img_shared_active).exists(),
+        "image still referenced by active Task B must be kept"
+    );
+    assert!(
+        uploads.join(&img_shared_archived).exists(),
+        "image still referenced by archived Task C must be kept"
+    );
+
+    // 2. Deleting Task B now frees `img_shared_active`.
+    orch.delete_work_item(&task_b.id).await.unwrap();
+    for _ in 0..100 {
+        if !uploads.join(&img_shared_active).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!uploads.join(&img_shared_active).exists());
+
+    // 3. Batch-deleting Task D and Task E together frees their mutually shared image.
+    orch.delete_work_items(&[task_d.id.clone(), task_e.id.clone()])
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !uploads.join(&img_batch_shared).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!uploads.join(&img_batch_shared).exists());
+    assert!(uploads.join(&img_shared_archived).exists());
+}
+
+#[tokio::test]
+async fn gc_orphan_uploads_reaps_only_old_unreferenced_uploads_and_respects_grace_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let paths = FlowBenchPaths::resolve(Some(&dir.path().join("fb-home")));
+    paths.ensure_dirs().unwrap();
+
+    let store = Store::open(&paths.db_file).unwrap();
+    store.set_scheduler_paused(true).unwrap();
+
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "octocat".to_string(),
+            name: "upload-gc-demo".to_string(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().to_string(),
+            default_branch: "main".to_string(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 300,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.to_string(),
+            initial_sync_mode: InitialSyncMode::ImportAll,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths.clone(),
+        GitHubClient::new("http://127.0.0.1:9"),
+    );
+
+    let uploads = paths.uploads_dir();
+    let tiny_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+
+    let old_orphan = build_stored_image_name(Some("old-orphan.png"), "png");
+    let recent_orphan = build_stored_image_name(Some("recent-orphan.png"), "png");
+    let old_active_ref = build_stored_image_name(Some("old-active.png"), "png");
+    let old_archived_ref = build_stored_image_name(Some("old-archived.png"), "png");
+
+    for name in [&old_orphan, &old_active_ref, &old_archived_ref] {
+        let p = uploads.join(name);
+        fs::write(&p, tiny_png).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+    }
+    fs::write(uploads.join(&recent_orphan), tiny_png).unwrap();
+
+    // Non-upload entries that GC must never remove.
+    let ds_store = uploads.join(".DS_Store");
+    fs::write(&ds_store, b"meta").unwrap();
+    let custom_subdir = uploads.join("custom-dir");
+    fs::create_dir_all(&custom_subdir).unwrap();
+    let outside_secret = dir.path().join("outside-secret.png");
+    fs::write(&outside_secret, tiny_png).unwrap();
+    #[cfg(unix)]
+    let symlink_name = {
+        let name = build_stored_image_name(Some("symlink.png"), "png");
+        std::os::unix::fs::symlink(&outside_secret, uploads.join(&name)).unwrap();
+        name
+    };
+
+    let active_abs = fs::canonicalize(uploads.join(&old_active_ref)).unwrap();
+    orch.enqueue_problem(CreateProblemRequest {
+        repo: repo.id.clone(),
+        title: Some("Active with old image".to_string()),
+        description: format!("![active](<{}>)", active_abs.display()),
+        labels: vec![],
+        author: None,
+    })
+    .await
+    .unwrap();
+
+    let archived_item = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Archived with old image".to_string()),
+            description: format!("![archived](/api/v1/uploads/{old_archived_ref})"),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+    store
+        .update_work_item_delivery(
+            &archived_item.id,
+            WorkItemStatus::Completed,
+            None,
+            None,
+            "done",
+        )
+        .unwrap();
+    store.mark_work_item_archived(&archived_item.id).unwrap();
+
+    // Run GC with default 1-hour grace period.
+    let report = orch
+        .gc_orphan_uploads(DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD)
+        .await
+        .unwrap();
+    assert!(report.errors.is_empty(), "unexpected errors: {:?}", report.errors);
+    assert_eq!(report.scanned_files, 4);
+    assert_eq!(report.referenced_files, 2);
+    assert_eq!(report.skipped_recent_files, 1);
+    assert_eq!(report.deleted_files, vec![old_orphan.clone()]);
+    assert_eq!(report.reclaimed_bytes, tiny_png.len() as u64);
+    #[cfg(unix)]
+    assert_eq!(report.skipped_non_upload_entries, 3);
+    #[cfg(not(unix))]
+    assert_eq!(report.skipped_non_upload_entries, 2);
+
+    assert!(!uploads.join(&old_orphan).exists());
+    assert!(uploads.join(&recent_orphan).exists());
+    assert!(uploads.join(&old_active_ref).exists());
+    assert!(uploads.join(&old_archived_ref).exists());
+    assert!(ds_store.exists());
+    assert!(custom_subdir.is_dir());
+    assert!(outside_secret.exists());
+    #[cfg(unix)]
+    assert!(uploads.join(&symlink_name).symlink_metadata().is_ok());
+
+    // Running GC with zero grace period reaps the remaining recent orphan too.
+    let immediate = orch.gc_orphan_uploads(Duration::ZERO).await.unwrap();
+    assert_eq!(immediate.deleted_files, vec![recent_orphan.clone()]);
+    assert!(!uploads.join(&recent_orphan).exists());
+    assert!(uploads.join(&old_active_ref).exists());
+    assert!(uploads.join(&old_archived_ref).exists());
+}
+
+#[test]
+fn next_daily_run_at_computes_5am_schedule_accurately() {
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+
+    // Before 05:00 -> same day 05:00:00
+    let before = tz.with_ymd_and_hms(2026, 12, 29, 4, 59, 59).unwrap();
+    assert_eq!(
+        next_daily_run_at(before, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE),
+        tz.with_ymd_and_hms(2026, 12, 29, 5, 0, 0).unwrap()
+    );
+
+    // Exactly 05:00:00 -> next day 05:00:00 (must not double-fire)
+    let exact = tz.with_ymd_and_hms(2026, 12, 29, 5, 0, 0).unwrap();
+    assert_eq!(
+        next_daily_run_at(exact, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE),
+        tz.with_ymd_and_hms(2026, 12, 30, 5, 0, 0).unwrap()
+    );
+
+    // Evening 21:32:18 -> next day 05:00:00
+    let evening = tz.with_ymd_and_hms(2026, 12, 29, 21, 32, 18).unwrap();
+    assert_eq!(
+        next_daily_run_at(evening, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE),
+        tz.with_ymd_and_hms(2026, 12, 30, 5, 0, 0).unwrap()
+    );
+
+    // Year rollover Dec 31 23:59:59 -> Jan 1 05:00:00 next year
+    let year_end = tz.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+    assert_eq!(
+        next_daily_run_at(year_end, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE),
+        tz.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap()
     );
 }

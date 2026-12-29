@@ -1399,3 +1399,115 @@ async fn upload_and_serve_image_and_validate_trigger_issue_number() {
     .await;
     assert_eq!(zero_issue_resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn service_autostart_endpoint_toggles_without_stopping_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = FlowBenchPaths::resolve(Some(dir.path()));
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_file).unwrap();
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths.clone(),
+        GitHubClient::new("http://127.0.0.1:9"),
+    );
+
+    let service_file = dir
+        .path()
+        .join("LaunchAgents")
+        .join("dev.flowbench.flowbenchd.plist");
+    let (state, _rx) = AppState::new(orch, store, paths, ServerConfig::default());
+    let state = state.with_service_file_override(service_file.clone());
+    let app = build_router(state);
+
+    // Initially disabled.
+    let resp = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/service/autostart")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let initial: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(initial["autostart_enabled"], false);
+    assert_eq!(initial["installed"], false);
+    assert!(!service_file.exists());
+
+    // Enable autostart via API: writes service file and keeps server responsive.
+    let resp = send_req(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/service/autostart")
+            .header(header::HOST, "127.0.0.1:1024")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "enabled": true }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let enabled: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(enabled["autostart_enabled"], true);
+    assert_eq!(enabled["installed"], true);
+    assert!(service_file.exists());
+
+    // Disable autostart via API: removes service file without stopping the running daemon.
+    let resp = send_req(
+        &app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/service/autostart")
+            .header(header::HOST, "127.0.0.1:1024")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "enabled": false }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let disabled: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(disabled["autostart_enabled"], false);
+    assert_eq!(disabled["installed"], false);
+    assert!(!service_file.exists());
+
+    // Subsequent health and status requests keep working normally.
+    let health = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/health")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let after = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/service/autostart")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(after.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_json["autostart_enabled"], false);
+}

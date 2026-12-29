@@ -4,29 +4,29 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Local, LocalResult, NaiveTime, TimeZone, Utc};
 use flowbench_agent::{
     AgentRunOptions, CommandBuildInput, RunOutcomeKind, RunnerNotification, StopReason,
     build_agent_command, run_agent_process,
 };
 use flowbench_core::{
     AgentKind, BatchActionResult, BatchArchiveResult, BatchDeleteResult, BatchUnarchiveResult,
-    BlockerCategory, BlockerOption,
-    BlockerSeverity, BlockerSpec, CheckpointKind, CheckpointSource, CreateProblemRequest,
-    DecisionBlocker, EffortRiskLevel, FlowBenchEvent, FlowBenchPaths, HandoffContext,
-    InitialSyncMode, IntegrateHandoff, IntegrationContext, IntegrationStrategy, IssueContext,
-    Notification, NotificationKind, NotificationSeverity, PermissionMode, PolicyContext,
-    ProgressPayload, PromptRenderContext, RepoContext, ResumeTarget, SessionStrategy, StageKind,
-    StageRunStatus, SubmitDecisionsRequest, VerifyHandoff, WaitExternalRequest, WorkItem,
-    WorkItemCleanupResult, WorkItemIntegration, WorkItemStatus, WorkspaceContext,
-    compute_overall_progress, derive_problem_title, format_user_decisions_markdown,
-    make_branch_name_for_source, new_id, plan_auto_resolved_blockers, render_auto_continue_prompt,
-    render_auto_finalize_prompt, render_stage_prompt, resolve_commit_conventions,
-    prepare_worktree_attachments,
-    stage_output_json_schema,
+    BlockerCategory, BlockerOption, BlockerSeverity, BlockerSpec, CheckpointKind, CheckpointSource,
+    CreateProblemRequest, DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD, DecisionBlocker, EffortRiskLevel,
+    FlowBenchEvent, FlowBenchPaths, HandoffContext, InitialSyncMode, IntegrateHandoff,
+    IntegrationContext, IntegrationStrategy, IssueContext, Notification, NotificationKind,
+    NotificationSeverity, PermissionMode, PolicyContext, ProgressPayload, PromptRenderContext,
+    RepoContext, ResumeTarget, SessionStrategy, StageKind, StageRunStatus, SubmitDecisionsRequest,
+    UploadGcReport, VerifyHandoff, WaitExternalRequest, WorkItem, WorkItemCleanupResult,
+    WorkItemIntegration, WorkItemStatus, WorkspaceContext, compute_overall_progress,
+    derive_problem_title, extract_referenced_upload_names_with_canonical,
+    format_user_decisions_markdown, is_valid_stored_image_name, make_branch_name_for_source,
+    new_id, plan_auto_resolved_blockers, prepare_worktree_attachments, remove_uploaded_image_if_safe,
+    render_auto_continue_prompt, render_auto_finalize_prompt, render_stage_prompt,
+    resolve_commit_conventions, stage_output_json_schema, upload_file_age,
 };
 use flowbench_git::{
     ExternalMergeCheck, LandOutcome, WorktreeDiff, abort_worktree_integration,
@@ -52,6 +52,53 @@ use tracing::{error, info, warn};
 
 const MAX_REPLAY_EVENTS: usize = 500;
 const MAX_AUTO_INTEGRATE_BRANCH_MOVED_RETRIES: u32 = 5;
+
+/// Local-time schedule for daily orphan upload GC (05:00).
+pub const ORPHAN_UPLOAD_GC_HOUR: u32 = 5;
+pub const ORPHAN_UPLOAD_GC_MINUTE: u32 = 0;
+const DAILY_SCHEDULE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Computes the next wall-clock occurrence of `hour:minute:00` strictly after `now` in `Tz`.
+/// Handles DST transitions without panicking (chooses earliest wall time for ambiguous fall-back
+/// times and advances +1h past non-existent spring-forward gaps).
+pub fn next_daily_run_at<Tz: TimeZone>(
+    now: DateTime<Tz>,
+    hour: u32,
+    minute: u32,
+) -> DateTime<Tz> {
+    let tz = now.timezone();
+    let target_time = NaiveTime::from_hms_opt(hour, minute, 0)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(5, 0, 0).expect("valid 05:00:00"));
+
+    let resolve_date = |date: chrono::NaiveDate| -> Option<DateTime<Tz>> {
+        let naive = date.and_time(target_time);
+        match tz.from_local_datetime(&naive) {
+            LocalResult::Single(dt) => Some(dt),
+            LocalResult::Ambiguous(earliest, _) => Some(earliest),
+            LocalResult::None => {
+                let shifted = naive + chrono::Duration::hours(1);
+                match tz.from_local_datetime(&shifted) {
+                    LocalResult::Single(dt) => Some(dt),
+                    LocalResult::Ambiguous(earliest, _) => Some(earliest),
+                    LocalResult::None => None,
+                }
+            }
+        }
+    };
+
+    let today = now.date_naive();
+    if let Some(today_target) = resolve_date(today)
+        && today_target > now
+    {
+        return today_target;
+    }
+    if let Some(tomorrow) = today.succ_opt()
+        && let Some(tomorrow_target) = resolve_date(tomorrow)
+    {
+        return tomorrow_target;
+    }
+    now + chrono::Duration::hours(24)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LandingAction {
@@ -173,6 +220,7 @@ pub struct Orchestrator {
     sse_clients: Arc<AtomicUsize>,
     shutting_down: Arc<AtomicBool>,
     desktop_notifier: Option<DesktopNotifier>,
+    uploads_gc_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Orchestrator {
@@ -194,6 +242,7 @@ impl Orchestrator {
             sse_clients: Arc::new(AtomicUsize::new(0)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             desktop_notifier: None,
+            uploads_gc_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -439,6 +488,72 @@ impl Orchestrator {
                 if let Err(err) = reconciler.reconcile_manually_merged_work_items().await {
                     warn!(error = %err, "background merged-branch cleanup reconciliation failed");
                 }
+            }
+        });
+
+        // Daily 05:00 local-time orphan upload GC task.
+        // Sleeps in <= 60s chunks and re-checks wall-clock `Local::now()` so macOS sleep/wake
+        // or clock/timezone changes never drift the daily 05:00 schedule indefinitely.
+        let upload_gc_orch = self.clone();
+        tokio::spawn(async move {
+            let mut next_run =
+                next_daily_run_at(Local::now(), ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE);
+            info!(
+                next_run = %next_run.to_rfc3339(),
+                "scheduled daily orphan upload GC"
+            );
+            loop {
+                if upload_gc_orch.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let now = Local::now();
+                if now >= next_run {
+                    match upload_gc_orch
+                        .gc_orphan_uploads(DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD)
+                        .await
+                    {
+                        Ok(report) => {
+                            if !report.deleted_files.is_empty() || !report.errors.is_empty() {
+                                info!(
+                                    scanned = report.scanned_files,
+                                    referenced = report.referenced_files,
+                                    deleted = report.deleted_files.len(),
+                                    skipped_recent = report.skipped_recent_files,
+                                    reclaimed_bytes = report.reclaimed_bytes,
+                                    errors = report.errors.len(),
+                                    "daily orphan upload GC completed"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "daily orphan upload GC failed");
+                        }
+                    }
+                    next_run = next_daily_run_at(
+                        Local::now(),
+                        ORPHAN_UPLOAD_GC_HOUR,
+                        ORPHAN_UPLOAD_GC_MINUTE,
+                    );
+                    continue;
+                }
+
+                // Re-anchor if the system clock jumped backwards significantly.
+                let remaining = next_run.signed_duration_since(now);
+                if remaining > chrono::Duration::hours(25) {
+                    next_run = next_daily_run_at(
+                        now,
+                        ORPHAN_UPLOAD_GC_HOUR,
+                        ORPHAN_UPLOAD_GC_MINUTE,
+                    );
+                    continue;
+                }
+
+                let sleep_dur = remaining
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1))
+                    .min(DAILY_SCHEDULE_POLL_INTERVAL)
+                    .max(Duration::from_millis(50));
+                tokio::time::sleep(sleep_dur).await;
             }
         });
     }
@@ -1448,10 +1563,275 @@ impl Orchestrator {
             if !active_ids.is_empty() {
                 orch.wait_for_items_stopped(&active_ids).await;
             }
+            let uploads_dir = orch.paths.uploads_dir();
+            let canonical_uploads = fs::canonicalize(&uploads_dir).ok();
+            let mut candidate_uploads = HashSet::new();
+            for job in &jobs {
+                candidate_uploads.extend(extract_referenced_upload_names_with_canonical(
+                    &job.item.body,
+                    &uploads_dir,
+                    canonical_uploads.as_deref(),
+                ));
+            }
+            if !candidate_uploads.is_empty()
+                && let Err(err) = orch.reclaim_unreferenced_uploads(&candidate_uploads).await
+            {
+                warn!(
+                    error = %err,
+                    "failed to reclaim unreferenced uploaded images during delete"
+                );
+            }
             for job in jobs {
                 orch.run_deleted_item_cleanup(job).await;
             }
         });
+    }
+
+    fn collect_referenced_uploads_from_store(
+        &self,
+        uploads_dir: &Path,
+        canonical_uploads: Option<&Path>,
+    ) -> OrchResult<HashSet<String>> {
+        let bodies = self.store.list_all_work_item_bodies()?;
+        let mut referenced = HashSet::new();
+        for body in bodies {
+            referenced.extend(extract_referenced_upload_names_with_canonical(
+                &body,
+                uploads_dir,
+                canonical_uploads,
+            ));
+        }
+        Ok(referenced)
+    }
+
+    /// Reclaims any stored upload files in `candidate_names` that are no longer referenced by any
+    /// remaining work item (active or archived) in SQLite.
+    pub async fn reclaim_unreferenced_uploads(
+        &self,
+        candidate_names: &HashSet<String>,
+    ) -> OrchResult<UploadGcReport> {
+        if candidate_names.is_empty() {
+            return Ok(UploadGcReport::default());
+        }
+        let uploads_dir = self.paths.uploads_dir();
+        if !uploads_dir.is_dir() {
+            return Ok(UploadGcReport::default());
+        }
+
+        let _guard = self.uploads_gc_lock.lock().await;
+        let canonical_uploads = fs::canonicalize(&uploads_dir).ok();
+        let referenced = self
+            .collect_referenced_uploads_from_store(&uploads_dir, canonical_uploads.as_deref())?;
+
+        let mut report = UploadGcReport {
+            scanned_files: candidate_names.len(),
+            ..Default::default()
+        };
+        let mut to_delete: Vec<String> = Vec::new();
+        for name in candidate_names {
+            if referenced.contains(name) {
+                report.referenced_files += 1;
+            } else {
+                to_delete.push(name.clone());
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(report);
+        }
+
+        let (deleted_files, reclaimed_bytes, errors) = tokio::task::spawn_blocking(move || {
+            let mut deleted_files = Vec::new();
+            let mut reclaimed_bytes = 0u64;
+            let mut errors = Vec::new();
+            for name in to_delete {
+                match remove_uploaded_image_if_safe(
+                    &uploads_dir,
+                    canonical_uploads.as_deref(),
+                    &name,
+                ) {
+                    Ok(Some(bytes)) => {
+                        deleted_files.push(name);
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        errors.push(format!("{name}: {err}"));
+                    }
+                }
+            }
+            (deleted_files, reclaimed_bytes, errors)
+        })
+        .await
+        .map_err(|e| {
+            OrchestratorError::Internal(anyhow::anyhow!("upload reclaim task join error: {e}"))
+        })?;
+
+        report.deleted_files = deleted_files;
+        report.reclaimed_bytes = reclaimed_bytes;
+        report.errors = errors;
+
+        if !report.deleted_files.is_empty() {
+            info!(
+                deleted = report.deleted_files.len(),
+                reclaimed_bytes = report.reclaimed_bytes,
+                "reclaimed unreferenced uploaded images after work item deletion"
+            );
+        }
+        for err in &report.errors {
+            warn!(error = %err, "failed to remove unreferenced uploaded image");
+        }
+
+        Ok(report)
+    }
+
+    /// Scans `<home>/uploads/` and deletes stored images that are not referenced by any remaining
+    /// work item (active or archived) and are at least `min_age` old.
+    ///
+    /// Disk entries are snapshotted *before* reading SQLite work-item bodies so any task submitted
+    /// concurrently during the scan is guaranteed to be seen as referenced.
+    pub async fn gc_orphan_uploads(&self, min_age: Duration) -> OrchResult<UploadGcReport> {
+        let uploads_dir = self.paths.uploads_dir();
+        if !uploads_dir.is_dir() {
+            return Ok(UploadGcReport::default());
+        }
+
+        let _guard = self.uploads_gc_lock.lock().await;
+        let now = SystemTime::now();
+
+        let scan_dir = uploads_dir.clone();
+        let (
+            canonical_uploads,
+            scanned_files,
+            skipped_non_upload_entries,
+            recent_names,
+            eligible_names,
+        ) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            let canonical_uploads = fs::canonicalize(&scan_dir).ok();
+            let mut scanned_files = 0usize;
+            let mut skipped_non_upload_entries = 0usize;
+            let mut recent_names: Vec<String> = Vec::new();
+            let mut eligible_names: Vec<String> = Vec::new();
+
+            for entry_res in fs::read_dir(&scan_dir)? {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    skipped_non_upload_entries += 1;
+                    continue;
+                };
+                if !is_valid_stored_image_name(name) {
+                    skipped_non_upload_entries += 1;
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    skipped_non_upload_entries += 1;
+                    continue;
+                }
+                scanned_files += 1;
+
+                if !min_age.is_zero() {
+                    match upload_file_age(&path, name, now) {
+                        Some(age) if age >= min_age => {}
+                        _ => {
+                            recent_names.push(name.to_string());
+                            continue;
+                        }
+                    }
+                }
+                eligible_names.push(name.to_string());
+            }
+
+            Ok((
+                canonical_uploads,
+                scanned_files,
+                skipped_non_upload_entries,
+                recent_names,
+                eligible_names,
+            ))
+        })
+        .await
+        .map_err(|e| {
+            OrchestratorError::Internal(anyhow::anyhow!("upload gc scan task join error: {e}"))
+        })?
+        .map_err(|e| OrchestratorError::Internal(anyhow::anyhow!("upload gc scan failed: {e}")))?;
+
+        let mut report = UploadGcReport {
+            scanned_files,
+            skipped_non_upload_entries,
+            ..Default::default()
+        };
+
+        if eligible_names.is_empty() {
+            report.skipped_recent_files = recent_names.len();
+            return Ok(report);
+        }
+
+        let referenced = self
+            .collect_referenced_uploads_from_store(&uploads_dir, canonical_uploads.as_deref())?;
+
+        let mut to_delete = Vec::new();
+        for name in eligible_names {
+            if referenced.contains(&name) {
+                report.referenced_files += 1;
+            } else {
+                to_delete.push(name);
+            }
+        }
+        for name in recent_names {
+            if referenced.contains(&name) {
+                report.referenced_files += 1;
+            } else {
+                report.skipped_recent_files += 1;
+            }
+        }
+
+        if to_delete.is_empty() {
+            return Ok(report);
+        }
+
+        let (deleted_files, reclaimed_bytes, errors) = tokio::task::spawn_blocking(move || {
+            let mut deleted_files = Vec::new();
+            let mut reclaimed_bytes = 0u64;
+            let mut errors = Vec::new();
+            for name in to_delete {
+                match remove_uploaded_image_if_safe(
+                    &uploads_dir,
+                    canonical_uploads.as_deref(),
+                    &name,
+                ) {
+                    Ok(Some(bytes)) => {
+                        deleted_files.push(name);
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        errors.push(format!("{name}: {err}"));
+                    }
+                }
+            }
+            (deleted_files, reclaimed_bytes, errors)
+        })
+        .await
+        .map_err(|e| {
+            OrchestratorError::Internal(anyhow::anyhow!("upload gc delete task join error: {e}"))
+        })?;
+
+        report.deleted_files = deleted_files;
+        report.reclaimed_bytes = reclaimed_bytes;
+        report.errors = errors;
+
+        for err in &report.errors {
+            warn!(error = %err, "orphan upload GC failed to remove file");
+        }
+
+        Ok(report)
     }
 
     fn collect_temp_artifact_dirs(&self, work_item_id: &str) -> Vec<PathBuf> {

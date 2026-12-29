@@ -227,6 +227,70 @@ pub fn write_service_file(spec: &ServiceSpec, target_file: Option<&Path>) -> Res
     Ok(dest)
 }
 
+/// Toggles OS login autostart without starting, stopping, or restarting the running daemon.
+pub fn set_autostart(spec: &ServiceSpec, enabled: bool) -> Result<ServiceStatus> {
+    set_autostart_at(spec, enabled, None)
+}
+
+/// Like [`set_autostart`], but targets `target_file` when provided (useful for isolated tests).
+pub fn set_autostart_at(
+    spec: &ServiceSpec,
+    enabled: bool,
+    target_file: Option<&Path>,
+) -> Result<ServiceStatus> {
+    let dest = target_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_file_path);
+
+    if enabled {
+        write_service_file(spec, Some(&dest))?;
+
+        #[cfg(target_os = "linux")]
+        if target_file.is_none() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .output();
+            let out = Command::new("systemctl")
+                .args(["--user", "enable", SYSTEMD_UNIT_NAME])
+                .output()
+                .context("failed to run systemctl enable")?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "systemctl enable failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        if target_file.is_none() {
+            if dest.exists() {
+                let out = Command::new("systemctl")
+                    .args(["--user", "disable", SYSTEMD_UNIT_NAME])
+                    .output()
+                    .context("failed to run systemctl disable")?;
+                if !out.status.success() {
+                    return Err(anyhow!(
+                        "systemctl disable failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+            }
+        } else if dest.exists() {
+            fs::remove_file(&dest)
+                .with_context(|| format!("failed to remove service file {}", dest.display()))?;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        if dest.exists() {
+            fs::remove_file(&dest)
+                .with_context(|| format!("failed to remove service file {}", dest.display()))?;
+        }
+    }
+
+    service_status_at(spec, target_file)
+}
+
 pub fn install_service(spec: &ServiceSpec) -> Result<ServiceStatus> {
     let dest = write_service_file(spec, None)?;
 
@@ -283,6 +347,9 @@ pub fn uninstall_service(spec: &ServiceSpec) -> Result<ServiceStatus> {
 
     #[cfg(target_os = "macos")]
     {
+        if dest.exists() {
+            fs::remove_file(&dest)?;
+        }
         let uid = unsafe { libc_uid() };
         let service_target = format!("gui/{uid}/{LAUNCHD_LABEL}");
         let _ = Command::new("launchctl")
@@ -295,14 +362,21 @@ pub fn uninstall_service(spec: &ServiceSpec) -> Result<ServiceStatus> {
         let _ = Command::new("systemctl")
             .args(["--user", "disable", "--now", SYSTEMD_UNIT_NAME])
             .output();
+        if dest.exists() {
+            fs::remove_file(&dest)?;
+        }
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .output();
     }
 
-    if dest.exists() {
-        fs::remove_file(&dest)?;
+    #[cfg(target_os = "windows")]
+    {
+        if dest.exists() {
+            fs::remove_file(&dest)?;
+        }
     }
+
     service_status(spec)
 }
 
@@ -398,15 +472,26 @@ pub fn restart_service(spec: &ServiceSpec) -> Result<ServiceStatus> {
 }
 
 pub fn service_status(spec: &ServiceSpec) -> Result<ServiceStatus> {
-    let service_file = default_service_file_path();
+    service_status_at(spec, None)
+}
+
+pub fn service_status_at(
+    spec: &ServiceSpec,
+    target_file: Option<&Path>,
+) -> Result<ServiceStatus> {
+    let service_file = target_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_service_file_path);
     let installed = service_file.exists();
     let log_file = spec.paths.logs_dir.join("daemon.log");
 
     #[cfg(target_os = "macos")]
-    let (running, detail) = {
+    let (running, detail, autostart_enabled) = if target_file.is_some() {
+        (false, None, installed)
+    } else {
         let uid = unsafe { libc_uid() };
         let service_target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-        match Command::new("launchctl")
+        let (running, detail) = match Command::new("launchctl")
             .args(["print", &service_target])
             .output()
         {
@@ -425,30 +510,50 @@ pub fn service_status(spec: &ServiceSpec) -> Result<ServiceStatus> {
                 )
             }
             _ => (false, None),
-        }
+        };
+        (running, detail, installed)
     };
 
     #[cfg(target_os = "linux")]
-    let (running, detail) = match Command::new("systemctl")
-        .args(["--user", "is-active", SYSTEMD_UNIT_NAME])
-        .output()
-    {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (out.status.success() && text == "active", Some(text))
-        }
-        Err(_) => (false, None),
+    let (running, detail, autostart_enabled) = if target_file.is_some() {
+        (false, None, installed)
+    } else {
+        let (running, detail) = match Command::new("systemctl")
+            .args(["--user", "is-active", SYSTEMD_UNIT_NAME])
+            .output()
+        {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (out.status.success() && text == "active", Some(text))
+            }
+            Err(_) => (false, None),
+        };
+        let autostart_enabled = if installed {
+            match Command::new("systemctl")
+                .args(["--user", "is-enabled", SYSTEMD_UNIT_NAME])
+                .output()
+            {
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    out.status.success() && matches!(text.as_str(), "enabled" | "enabled-runtime")
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        (running, detail, autostart_enabled)
     };
 
     #[cfg(target_os = "windows")]
-    let (running, detail) = (false, None);
+    let (running, detail, autostart_enabled) = (false, None, installed);
 
     Ok(ServiceStatus {
         platform: env::consts::OS.to_string(),
         label: LAUNCHD_LABEL.to_string(),
         installed,
         running,
-        autostart_enabled: installed,
+        autostart_enabled,
         service_file: service_file.to_string_lossy().to_string(),
         log_file: log_file.to_string_lossy().to_string(),
         daemon_binary: spec.daemon_binary.to_string_lossy().to_string(),

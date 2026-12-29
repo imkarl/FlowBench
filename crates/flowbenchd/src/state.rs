@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use flowbench_core::{FlowBenchPaths, ServerConfig};
@@ -12,6 +13,7 @@ pub struct AppState {
     pub paths: FlowBenchPaths,
     pub server_config: Arc<RwLock<ServerConfig>>,
     pub rebind_tx: watch::Sender<ServerConfig>,
+    pub service_file_override: Option<PathBuf>,
 }
 
 impl AppState {
@@ -28,8 +30,14 @@ impl AppState {
             paths,
             server_config: Arc::new(RwLock::new(initial_server)),
             rebind_tx,
+            service_file_override: None,
         };
         (state, rebind_rx)
+    }
+
+    pub fn with_service_file_override(mut self, path: PathBuf) -> Self {
+        self.service_file_override = Some(path);
+        self
     }
 
     pub fn current_server_config(&self) -> ServerConfig {
