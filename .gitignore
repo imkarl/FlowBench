@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+/web/node_modules
+/web/dist
+/web/.vite
+/web/coverage
+.pnpm-store/
+.flowbench/
+.DS_Store
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.local

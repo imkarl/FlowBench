@@ -1,0 +1,34 @@
+[package]
+name = "flowbenchd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flowbench-agent.workspace = true
+flowbench-core.workspace = true
+flowbench-git.workspace = true
+flowbench-github.workspace = true
+flowbench-orchestrator.workspace = true
+flowbench-service.workspace = true
+flowbench-store.workspace = true
+futures.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+flowbench-testkit.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

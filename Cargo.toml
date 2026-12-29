@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flowbench-core",
+    "crates/flowbench-store",
+    "crates/flowbench-agent",
+    "crates/flowbench-github",
+    "crates/flowbench-git",
+    "crates/flowbench-orchestrator",
+    "crates/flowbench-service",
+    "crates/flowbenchd",
+    "crates/flowbench-cli",
+    "crates/flowbench-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = { version = "0.8", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+dirs = "6.0"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+mime_guess = "2.0"
+minijinja = "2.10"
+notify = "9.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled", "chrono"] }
+rust-embed = "8.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3.23"
+thiserror = "2.0"
+tokio = { version = "1.52", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ulid = "1.2"
+url = "2.5"
+uuid = { version = "1.23", features = ["v4", "serde"] }
+
+flowbench-core = { path = "crates/flowbench-core" }
+flowbench-store = { path = "crates/flowbench-store" }
+flowbench-agent = { path = "crates/flowbench-agent" }
+flowbench-github = { path = "crates/flowbench-github" }
+flowbench-git = { path = "crates/flowbench-git" }
+flowbench-orchestrator = { path = "crates/flowbench-orchestrator" }
+flowbench-service = { path = "crates/flowbench-service" }
+flowbench-testkit = { path = "crates/flowbench-testkit" }

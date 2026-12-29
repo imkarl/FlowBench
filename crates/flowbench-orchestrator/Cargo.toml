@@ -1,0 +1,24 @@
+[package]
+name = "flowbench-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+flowbench-agent.workspace = true
+flowbench-core.workspace = true
+flowbench-git.workspace = true
+flowbench-github.workspace = true
+flowbench-store.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+flowbench-testkit.workspace = true
+tempfile.workspace = true
