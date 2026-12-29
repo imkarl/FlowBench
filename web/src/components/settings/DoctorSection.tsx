@@ -75,6 +75,22 @@ export function DoctorSection() {
             }
             detail={data.github.resolved_path}
           />
+          {data.feishu && (
+            <Check
+              state={
+                !data.feishu.installed ? 'off' : data.feishu.user.available ? 'ok' : 'warn'
+              }
+              name="飞书"
+              result={
+                !data.feishu.installed
+                  ? '未安装 lark-cli，仅从表格导入任务时需要'
+                  : data.feishu.user.available
+                    ? `已登录${data.feishu.user.name ? ` ${data.feishu.user.name}` : ''}`
+                    : `未登录，请运行 ${data.feishu.login_command}`
+              }
+              detail={data.feishu.resolved_path}
+            />
+          )}
           {data.agents.map((agent) => (
             <Check
               key={agent.id}

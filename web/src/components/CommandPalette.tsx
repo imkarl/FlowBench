@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Plus, Search, type LucideIcon } from 'lucide-react';
+import { Plus, Search, Table2, type LucideIcon } from 'lucide-react';
 import { api } from '../api';
 import { formatWorkItemRef } from '../types';
 import { STATUS_META, TONE_TEXT, workItemPath } from '../utils/workItem';
@@ -72,6 +72,14 @@ function OpenPalette({ onClose, pages }: CommandPaletteProps) {
         icon: Plus,
         iconCls: 'text-muted',
         run: openNewTask,
+      },
+      {
+        id: 'import-sheet',
+        label: '从飞书表格导入任务',
+        keywords: 'import sheet feishu lark 在线文档 批量',
+        icon: Table2,
+        iconCls: 'text-muted',
+        run: () => navigate('/import'),
       },
       ...pages.map(
         (p): Command => ({

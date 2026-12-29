@@ -5,6 +5,7 @@ import {
   Archive,
   ArchiveRestore,
   ChevronLeft,
+  Clock,
   Ellipsis,
   Pause,
   Play,
@@ -51,6 +52,7 @@ import {
   type WorkItem,
   type WorkItemDetail,
 } from '../types';
+import { formatResetTime } from '../utils/pipeline';
 import { workspaceSummary } from '../utils/workspace';
 import {
   agentName,
@@ -126,6 +128,7 @@ function TaskDetail({
   const isProblem = isProblemWorkItem(item);
   const isDecision = item.status === 'paused_for_decision';
   const isWaiting = item.status === 'waiting_external';
+  const isWaitingQuota = item.status === 'waiting_quota';
   const listPath = item.archived_at ? '/?view=archived' : '/';
 
   const openBlockers = blockers.filter((b) => b.status === 'open');
@@ -293,6 +296,7 @@ function TaskDetail({
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="min-w-0 space-y-4">
           {isWaiting && <WaitingPanel item={item} repoId={repository?.id} onChanged={refresh} />}
+          {isWaitingQuota && <WaitingQuotaPanel item={item} onChanged={refresh} />}
 
           <Tabs<DetailTab>
             label="任务内容"
@@ -435,7 +439,7 @@ function RunView({
             >
               {attempts.map((r) => (
                 <option key={r.id} value={r.id}>
-                  第 {r.attempt} 次执行
+                  第 {r.attempt} 次执行{r.rate_limited ? '（限额切换）' : ''}
                 </option>
               ))}
             </select>
@@ -451,8 +455,15 @@ function RunView({
       {run.error_message && (
         <div
           role="alert"
-          className="whitespace-pre-wrap break-words rounded-lg border border-danger/30 bg-danger/[0.07] px-4 py-3 text-[13px] leading-relaxed"
+          className={`whitespace-pre-wrap break-words rounded-lg border px-4 py-3 text-[13px] leading-relaxed ${
+            run.rate_limited
+              ? 'border-warn/40 bg-warn/[0.06]'
+              : 'border-danger/30 bg-danger/[0.07]'
+          }`}
         >
+          {run.rate_limited && (
+            <span className="mr-2 font-medium text-warn">[触发限额 · 已自动冷却/切换]</span>
+          )}
           {run.error_message}
         </div>
       )}
@@ -589,6 +600,51 @@ function WaitingPanel({
           {resumeMut.isPending ? '恢复中...' : reply.trim() ? '带上答复并恢复' : '直接恢复'}
         </button>
       </div>
+    </section>
+  );
+}
+
+function WaitingQuotaPanel({ item, onChanged }: { item: WorkItem; onChanged: () => void }) {
+  const { pushToast } = useToast();
+  const wakeMut = useMutation({
+    mutationFn: () => api.resumeWorkItem(item.id),
+    onSuccess: () => {
+      onChanged();
+      pushToast('success', '已唤醒任务', '已解除当前阶段候选 Agent 冷却并重新入队');
+    },
+    onError: (e: Error) => pushToast('error', '唤醒失败', e.message),
+  });
+
+  return (
+    <section
+      aria-label="等待限额恢复"
+      className="fb-card flex flex-wrap items-center justify-between gap-3 border-warn/40 bg-warn/[0.04] p-4"
+    >
+      <div className="min-w-0 flex-1 space-y-1 text-[13px]">
+        <div className="flex items-center gap-2 font-semibold text-fg">
+          <Clock className="h-4 w-4 shrink-0 text-warn" />
+          <span>
+            等待 Agent 限额恢复 · 预计 {formatResetTime(item.quota_wait_until)} 自动继续
+          </span>
+        </div>
+        <p className="text-muted">{item.status_summary}</p>
+        <p className="text-xs text-faint">
+          到期后会自动恢复并承接已有进度继续执行；你也可以前往
+          <Link to="/pipeline" className="fb-link mx-1">
+            流水线设置
+          </Link>
+          添加其他备选 Agent 立即接力。
+        </p>
+      </div>
+      <button
+        type="button"
+        disabled={wakeMut.isPending}
+        onClick={() => wakeMut.mutate()}
+        className="fb-btn-secondary shrink-0"
+      >
+        <Play className="h-3.5 w-3.5" />
+        {wakeMut.isPending ? '唤醒中...' : '立即尝试继续'}
+      </button>
     </section>
   );
 }

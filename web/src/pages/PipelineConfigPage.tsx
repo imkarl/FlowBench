@@ -4,6 +4,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw, TriangleAlert } from 'lucide-react';
 import { api } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { AgentCooldownBanner } from '../components/pipeline/AgentCooldownBanner';
+import { ImportEnrichRow } from '../components/pipeline/ImportEnrichRow';
 import { PolicyPanel } from '../components/pipeline/PolicyPanel';
 import { PromptsPanel } from '../components/pipeline/PromptsPanel';
 import { StageRow } from '../components/pipeline/StageRow';
@@ -236,19 +238,36 @@ export function PipelineConfigPage() {
           commitSettingsPath={repo ? '/repos' : '/settings#section-commit'}
         />
       ) : (
-        <ul key={scope} className="fb-card divide-y divide-line">
-          {STAGES.map(({ key }) => (
-            <StageRow
-              key={key}
-              stage={key}
-              config={draft[key]}
-              agents={catalog.data?.agents ?? []}
-              onChange={(updater) =>
-                pipeline.setDraft((prev) => ({ ...prev, [key]: updater(prev[key]) }))
-              }
-            />
-          ))}
-        </ul>
+        <div key={scope} className="space-y-4">
+          <AgentCooldownBanner />
+          <ul className="fb-card divide-y divide-line">
+            {STAGES.map(({ key }) => (
+              <StageRow
+                key={key}
+                stage={key}
+                config={draft[key]}
+                agents={catalog.data?.agents ?? []}
+                onChange={(updater) =>
+                  pipeline.setDraft((prev) => ({ ...prev, [key]: updater(prev[key]) }))
+                }
+              />
+            ))}
+          </ul>
+          <ImportEnrichRow
+            spec={draft.import_enrich ?? null}
+            fallbacks={draft.import_enrich_fallbacks ?? []}
+            analysis={draft.analysis.spec}
+            analysisFallbacks={draft.analysis.fallback_specs ?? []}
+            agents={catalog.data?.agents ?? []}
+            onChange={(import_enrich, import_enrich_fallbacks) =>
+              pipeline.setDraft((prev) => ({
+                ...prev,
+                import_enrich,
+                import_enrich_fallbacks,
+              }))
+            }
+          />
+        </div>
       )}
 
       <SaveBar

@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FolderGit2, Hash } from 'lucide-react';
 import { api } from '../api';
@@ -314,6 +314,13 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
             </Disclosure>
 
             <div className="flex items-center justify-end gap-3">
+              <Link
+                to="/import"
+                onClick={() => setOpen(false)}
+                className="fb-link mr-auto text-[13px]"
+              >
+                从飞书表格批量导入
+              </Link>
               <kbd className="font-sans text-xs text-faint">
                 {mode === 'issue' ? 'Enter 提交' : '⌘/Ctrl + Enter'}
               </kbd>

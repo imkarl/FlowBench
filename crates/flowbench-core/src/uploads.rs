@@ -121,6 +121,59 @@ pub fn build_stored_image_name(original_name: Option<&str>, ext: &str) -> String
     format!("{}_{}.{}", Ulid::new(), safe_stem, ext)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUpload {
+    pub filename: String,
+    pub stored_name: String,
+    pub path: PathBuf,
+    pub mime_type: &'static str,
+}
+
+impl StoredUpload {
+    pub fn url(&self) -> String {
+        format!("{UPLOAD_API_PREFIX}{}", self.stored_name)
+    }
+}
+
+#[derive(Debug)]
+pub enum StoreUploadError {
+    /// The content is not an acceptable image.
+    Rejected(String),
+    Io(std::io::Error),
+}
+
+/// Validates image bytes and stores them under a fresh name in `uploads_dir`.
+pub fn store_uploaded_image(
+    uploads_dir: &Path,
+    bytes: &[u8],
+    original_name: Option<&str>,
+) -> Result<StoredUpload, StoreUploadError> {
+    let reject = |msg: String| Err(StoreUploadError::Rejected(msg));
+    if bytes.is_empty() {
+        return reject("上传图片内容不能为空".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_UPLOAD_BYTES {
+        return reject(format!(
+            "图片大小不能超过 {} MB",
+            MAX_IMAGE_UPLOAD_BYTES / (1024 * 1024)
+        ));
+    }
+    let Some(format) = detect_image_format(bytes) else {
+        return reject("不支持的图片格式，仅支持 PNG、JPEG、GIF 或 WebP 图片".to_string());
+    };
+    let filename = sanitize_display_filename(original_name, format.extension());
+    let stored_name = build_stored_image_name(Some(&filename), format.extension());
+    fs::create_dir_all(uploads_dir).map_err(StoreUploadError::Io)?;
+    let stored_path = uploads_dir.join(&stored_name);
+    fs::write(&stored_path, bytes).map_err(StoreUploadError::Io)?;
+    Ok(StoredUpload {
+        filename,
+        stored_name,
+        path: fs::canonicalize(&stored_path).unwrap_or(stored_path),
+        mime_type: format.mime_type(),
+    })
+}
+
 /// Strictly validates a stored upload filename to prevent path traversal or unexpected file types.
 pub fn is_valid_stored_image_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 160 {

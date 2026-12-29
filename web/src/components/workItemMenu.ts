@@ -62,12 +62,11 @@ export function workItemMenu(
       icon: GitPullRequest,
       href: item.pr_url!,
     },
-    !isProblemWorkItem(item) &&
-      Boolean(item.html_url) && {
-        label: '在 GitHub 打开 Issue',
-        icon: ExternalLink,
-        href: item.html_url,
-      },
+    Boolean(item.html_url) && {
+      label: isProblemWorkItem(item) ? '打开来源表格' : '在 GitHub 打开 Issue',
+      icon: ExternalLink,
+      href: item.html_url,
+    },
     Boolean(item.latest_resume_command) && {
       label: '复制终端恢复命令',
       icon: Copy,

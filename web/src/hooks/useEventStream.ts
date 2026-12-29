@@ -34,7 +34,7 @@ function markEventInvalidated(queryClient: QueryClient, ev: FlowBenchEvent): boo
   const key =
     typeof ev.event_id === 'number' && ev.event_id > 0
       ? `id:${ev.event_id}`
-      : `sig:${ev.event_type}:${ev.timestamp ?? ''}:${ev.work_item_id ?? ''}:${ev.stage_run_id ?? ''}`;
+      : `sig:${ev.event_type}:${ev.timestamp ?? ''}:${ev.work_item_id ?? ''}:${ev.stage_run_id ?? ''}:${ev.payload?.session_id ?? ''}`;
 
   if (seen.has(key)) {
     return false;
@@ -60,6 +60,18 @@ function invalidateQueriesForEvent(queryClient: QueryClient, ev: FlowBenchEvent)
 
   if (ev.event_type === 'settings_updated') {
     void queryClient.invalidateQueries({ queryKey: ['general-settings'] });
+    return;
+  }
+
+  if (ev.event_type === 'import_session_updated') {
+    void queryClient.invalidateQueries({ queryKey: ['import', ev.payload.session_id] });
+    void queryClient.invalidateQueries({ queryKey: ['imports'] });
+    return;
+  }
+
+  if (ev.event_type === 'agent_cooldowns_updated') {
+    void queryClient.invalidateQueries({ queryKey: ['agent-cooldowns'] });
+    void queryClient.invalidateQueries({ queryKey: ['health'] });
     return;
   }
 

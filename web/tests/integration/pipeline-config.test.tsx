@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -744,6 +744,178 @@ describe('PipelineConfigPage', () => {
     });
     expect(savedPipeline!.blocker_policy?.auto_resolve_low_risk).toBe(true);
 
+    vi.unstubAllGlobals();
+  });
+
+  it('sets a separate agent for spreadsheet import and returns to following analysis', async () => {
+    const user = userEvent.setup();
+    const stage = {
+      enabled: true,
+      require_approval_gate: false,
+      spec: {
+        agent: 'agy' as const,
+        model: 'gemini-4-neon',
+        thinking_level: 'xhigh' as const,
+        permission_mode: 'auto_approve' as const,
+        session_strategy: 'fresh' as const,
+        timeout_secs: 600,
+        extra_args: [],
+      },
+    };
+    let saved: PipelineConfig = {
+      analysis: stage,
+      plan: stage,
+      implement: stage,
+      verify: stage,
+      max_fix_loops: 2,
+      allow_git_commit: true,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'PUT') saved = JSON.parse(String(init.body)) as PipelineConfig;
+        const body = url.includes('/settings/pipeline')
+          ? saved
+          : url.includes('/agents/catalog')
+            ? { agents: [] }
+            : { repositories: [] };
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ToastProvider>
+          <MemoryRouter>
+            <PipelineConfigPage />
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    const follow = '跟随“分诊分析”：Antigravity · gemini-4-neon · 思考 xhigh';
+    expect(await screen.findByText(follow)).toBeInTheDocument();
+    const toggle = screen.getByRole('switch', { name: '单独设置表格导入补全' });
+    await user.click(toggle);
+    await user.selectOptions(screen.getByRole('combobox', { name: '表格导入补全 Agent' }), 'claude');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(saved.import_enrich?.agent).toBe('claude'));
+    expect(saved.analysis.spec.agent).toBe('agy');
+
+    await user.click(toggle);
+    await user.click(await screen.findByRole('button', { name: '保存' }));
+    await waitFor(() => expect(saved.import_enrich).toBeNull());
+    expect(screen.getByText(follow)).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
+  it('configures 3+ prioritized fallback agents per stage, reorders priorities, and clears active cooldowns', async () => {
+    const user = userEvent.setup();
+    const stage = {
+      enabled: true,
+      require_approval_gate: false,
+      spec: {
+        agent: 'claude' as const,
+        model: 'claude-opus-5-6',
+        thinking_level: 'high' as const,
+        permission_mode: 'workspace_write' as const,
+        session_strategy: 'fresh' as const,
+        timeout_secs: 600,
+        extra_args: [],
+      },
+      fallback_specs: [],
+    };
+    let saved: PipelineConfig = {
+      analysis: stage,
+      plan: stage,
+      implement: stage,
+      verify: stage,
+      max_fix_loops: 2,
+      allow_git_commit: true,
+    };
+    let cooldowns = [
+      {
+        key: 'claude:*',
+        agent_kind: 'claude',
+        scope: 'agent',
+        model: null,
+        reason: "You've hit your 5-hour limit · resets 6am",
+        resets_at: new Date(Date.now() + 3600_000).toISOString(),
+        reset_time_exact: true,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/agents/cooldowns') && init?.method === 'DELETE') {
+          cooldowns = [];
+          return new Response(JSON.stringify({ cleared: true, key: 'claude:*', cooldowns }), {
+            status: 200,
+          });
+        }
+        if (url.includes('/agents/cooldowns')) {
+          return new Response(JSON.stringify({ cooldowns }), { status: 200 });
+        }
+        if (url.includes('/settings/pipeline') && init?.method === 'PUT') {
+          saved = JSON.parse(String(init.body)) as PipelineConfig;
+        }
+        const body = url.includes('/settings/pipeline')
+          ? saved
+          : url.includes('/agents/catalog')
+            ? {
+                agents: [
+                  { id: 'claude', display_name: 'Claude Code', available: true, models: ['claude-opus-5-6'], default_model: 'claude-opus-5-6' },
+                  { id: 'codex', display_name: 'Codex', available: true, models: ['gpt-5.4'], default_model: 'gpt-5.4' },
+                  { id: 'agy', display_name: 'Antigravity', available: true, models: ['gemini-4-neon'], default_model: 'gemini-4-neon' },
+                ],
+              }
+            : { repositories: [] };
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ToastProvider>
+          <MemoryRouter>
+            <PipelineConfigPage />
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    // Cooldown banner is shown and can be cleared
+    expect(await screen.findByText('1 个 Agent 正处于限额冷却中')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '解除冷却' }));
+    await waitFor(() =>
+      expect(screen.queryByText('1 个 Agent 正处于限额冷却中')).not.toBeInTheDocument(),
+    );
+
+    // Add 2 fallbacks to `编码实现` to form a 3-Agent chain (#1 claude -> #2 codex -> #3 agy)
+    const implRow = screen.getByRole('listitem', { name: '编码实现' });
+    const addBtn = within(implRow).getByRole('button', { name: '添加限额备选 Agent' });
+    await user.click(addBtn);
+    await user.click(addBtn);
+
+    expect(within(implRow).getByRole('combobox', { name: '编码实现 备选 #2 Agent' })).toHaveValue(
+      'codex',
+    );
+    expect(within(implRow).getByRole('combobox', { name: '编码实现 备选 #3 Agent' })).toHaveValue(
+      'agy',
+    );
+
+    // Move #2 (codex) up to #1 -> chain becomes #1 codex -> #2 claude -> #3 agy
+    await user.click(within(implRow).getByRole('button', { name: '上移 编码实现 备选 #2' }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(saved.implement.spec.agent).toBe('codex'));
+    expect(saved.implement.fallback_specs?.map((s) => s.agent)).toEqual(['claude', 'agy']);
     vi.unstubAllGlobals();
   });
 });

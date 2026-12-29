@@ -14,7 +14,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::adapter::{BuiltAgentCommand, build_resume_command};
 use crate::discovery::build_sanitized_env_with_proxy;
-use crate::parser::{RunFailureDiagnostics, StreamParser, extract_json_object_for_stage};
+use crate::parser::{
+    RunFailureDiagnostics, StreamParser, detect_rate_limit_from_failure,
+    extract_json_object_for_stage, extract_json_object_matching,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
@@ -64,6 +67,8 @@ pub struct AgentRunResult {
 pub struct AgentRunOptions {
     pub agent: AgentKind,
     pub expected_stage: Option<StageKind>,
+    /// Recognises the final JSON result of runs that are not pipeline stages.
+    pub output_matcher: Option<fn(&Value) -> bool>,
     pub command: BuiltAgentCommand,
     pub prompt_text: String,
     pub schema_json: Option<Value>,
@@ -152,6 +157,9 @@ pub async fn run_agent_process(
         opts.command.preassigned_session_id.clone(),
     )
     .with_expected_stage(opts.expected_stage);
+    if let Some(check) = opts.output_matcher {
+        parser = parser.with_output_matcher(check);
+    }
     if let Some(sid) = &opts.command.preassigned_session_id {
         let resume = build_resume_command(&opts.agent, &opts.command.cwd, sid);
         let _ = notify_tx.send(RunnerNotification::SessionCaptured {
@@ -307,7 +315,10 @@ pub async fn run_agent_process(
         && let Some(last_msg_path) = &opts.command.codex_last_message_file
         && let Ok(raw) = fs::read_to_string(last_msg_path)
     {
-        structured_output = extract_json_object_for_stage(&raw, opts.expected_stage);
+        structured_output = match opts.output_matcher {
+            Some(check) => extract_json_object_matching(&raw, check),
+            None => extract_json_object_for_stage(&raw, opts.expected_stage),
+        };
     }
 
     let session_id = parser.session_id().map(str::to_string);
@@ -316,9 +327,10 @@ pub async fn run_agent_process(
         .map(|sid| build_resume_command(&opts.agent, &opts.command.cwd, sid));
     let (input_tokens, output_tokens, cost_usd) = parser.usage();
     let stderr_excerpt = stderr_lines.join("\n");
-    let diagnostics = parser.diagnostics();
+    let mut diagnostics = parser.diagnostics();
 
     let (outcome, error_message) = if let Some(forced) = stop_triggered {
+        diagnostics.rate_limit = None;
         let msg = match forced {
             RunOutcomeKind::TimedOut => Some(format!(
                 "Stage execution exceeded timeout ({}s)",
@@ -336,6 +348,12 @@ pub async fn run_agent_process(
         if let Some(stream_err) = &diagnostics.stream_error
             && (structured_output.is_none() || parser.has_terminal_stream_error())
         {
+            diagnostics.rate_limit = detect_rate_limit_from_failure(
+                &opts.agent,
+                &diagnostics,
+                &stderr_excerpt,
+                parser.accumulated_text(),
+            );
             let stderr_summary = summarize_stderr(&stderr_excerpt);
             let msg = if !stderr_summary.is_empty() && !stream_err.contains(&stderr_summary) {
                 format!("{stream_err} | stderr: {stderr_summary}")
@@ -344,6 +362,7 @@ pub async fn run_agent_process(
             };
             (RunOutcomeKind::Failed, Some(msg))
         } else if diagnostics.has_permission_denial() && structured_output.is_none() {
+            diagnostics.rate_limit = None;
             (
                 RunOutcomeKind::Failed,
                 Some(format_permission_denial_error(
@@ -353,9 +372,16 @@ pub async fn run_agent_process(
                 )),
             )
         } else {
+            diagnostics.rate_limit = None;
             (RunOutcomeKind::Completed, None)
         }
     } else {
+        diagnostics.rate_limit = detect_rate_limit_from_failure(
+            &opts.agent,
+            &diagnostics,
+            &stderr_excerpt,
+            parser.accumulated_text(),
+        );
         (
             RunOutcomeKind::Failed,
             Some(format_process_failure_error(

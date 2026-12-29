@@ -15,6 +15,8 @@ export const SSE_EVENT_TYPES = [
   'notification_created',
   'notifications_updated',
   'settings_updated',
+  'import_session_updated',
+  'agent_cooldowns_updated',
 ] as const;
 
 const CHANNEL_NAME = 'flowbench_sse_v1';

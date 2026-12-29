@@ -1,0 +1,18 @@
+[package]
+name = "flowbench-feishu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flowbench-agent.workspace = true
+flowbench-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+flowbench-testkit.workspace = true

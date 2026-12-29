@@ -4,6 +4,7 @@ import { Layout } from './components/Layout';
 import { NewTaskProvider } from './components/NewTaskProvider';
 import { ToastProvider } from './components/ToastProvider';
 import { DashboardPage } from './pages/DashboardPage';
+import { ImportPage } from './pages/ImportPage';
 import { PipelineConfigPage } from './pages/PipelineConfigPage';
 import { ReposPage } from './pages/ReposPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -23,6 +24,8 @@ export function AppRoutes() {
     <Routes>
       <Route path="/" element={<DashboardPage />} />
       <Route path="/work-items/:id" element={<WorkItemDetailPage />} />
+      <Route path="/import" element={<ImportPage />} />
+      <Route path="/import/:id" element={<ImportPage />} />
       <Route path="/repos" element={<ReposPage />} />
       <Route path="/pipeline" element={<PipelineConfigPage />} />
       <Route path="/settings" element={<SettingsPage />} />

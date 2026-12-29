@@ -1511,3 +1511,127 @@ async fn service_autostart_endpoint_toggles_without_stopping_daemon() {
     .unwrap();
     assert_eq!(after_json["autostart_enabled"], false);
 }
+
+#[tokio::test]
+async fn agent_cooldowns_api_lists_clears_and_exposes_health_counts() {
+    use chrono::Duration as ChronoDuration;
+    use flowbench_core::{AgentKind, CooldownScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = FlowBenchPaths::resolve(Some(dir.path()));
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_file).unwrap();
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths.clone(),
+        GitHubClient::new("http://127.0.0.1:9"),
+    );
+
+    let future = Utc::now() + ChronoDuration::hours(2);
+    store
+        .upsert_agent_cooldown(
+            &AgentKind::Claude,
+            CooldownScope::Agent,
+            Some("claude-opus-5-6"),
+            "You've hit your 5-hour limit",
+            future,
+            true,
+            None,
+        )
+        .unwrap();
+    store
+        .upsert_agent_cooldown(
+            &AgentKind::Agy,
+            CooldownScope::Model,
+            Some("gemini-4-neon"),
+            "HTTP 429 RESOURCE_EXHAUSTED",
+            future,
+            false,
+            None,
+        )
+        .unwrap();
+
+    let (state, _rx) = AppState::new(orch, store, paths, ServerConfig::default());
+    let app = build_router(state);
+
+    let list_resp = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/agents/cooldowns")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_json["cooldowns"].as_array().unwrap().len(), 2);
+
+    let health_resp = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/health")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(health_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(health_json["counts"]["active_cooldowns"], 2);
+    assert_eq!(health_json["counts"]["waiting_quota"], 0);
+
+    // Clear one cooldown by encoded key (`claude:*` -> `claude%3A*`)
+    let del_one = send_req(
+        &app,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/agents/cooldowns/claude%3A*")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(del_one.status(), StatusCode::OK);
+    let del_one_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_one.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del_one_json["cleared"], true);
+    assert_eq!(del_one_json["cooldowns"].as_array().unwrap().len(), 1);
+
+    // Clear all remaining cooldowns
+    let del_all = send_req(
+        &app,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/agents/cooldowns")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(del_all.status(), StatusCode::OK);
+    let del_all_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_all.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del_all_json["cleared_count"], 1);
+    assert_eq!(del_all_json["cooldowns"].as_array().unwrap().len(), 0);
+}

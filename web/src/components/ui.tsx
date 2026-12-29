@@ -5,7 +5,7 @@ export function PageHeader({ title, children }: { title: string; children?: Reac
   return (
     <div className="flex min-h-8 flex-wrap items-center justify-between gap-3">
       <h1 className="text-lg font-semibold text-fg">{title}</h1>
-      {children && <div className="flex flex-wrap items-center gap-2">{children}</div>}
+      {children && <div className="flex min-w-0 flex-wrap items-center gap-2">{children}</div>}
     </div>
   );
 }

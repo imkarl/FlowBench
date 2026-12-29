@@ -18,14 +18,13 @@ use flowbench_agent::{
 };
 use flowbench_core::{
     BatchArchiveWorkItemsRequest, BatchDeleteWorkItemsRequest, BootstrapConfig,
-    CreateProblemRequest, CreateRepositoryRequest,
-    GeneralSettings, MAX_IMAGE_UPLOAD_BYTES, NotificationKind, NotificationSettings,
-    PipelineConfig, PromptRenderContext, PromptTemplates, SOURCE_KIND_GITHUB_ISSUE, ServerConfig,
-    StageAgentSpec, StageKind, SubmitDecisionsRequest, UPLOAD_API_PREFIX, UpdateRepositoryRequest,
-    WaitExternalRequest, WorkItem, WorkItemStatus, WorkspaceState, build_stored_image_name,
-    check_port_available, detect_image_format, is_valid_stored_image_name,
-    mime_type_for_image_name, render_stage_prompt, sanitize_display_filename,
-    save_bootstrap_config, stage_output_json_schema, validate_host, validate_port,
+    CreateProblemRequest, CreateRepositoryRequest, GeneralSettings, MAX_IMAGE_UPLOAD_BYTES,
+    NotificationKind, NotificationSettings, PipelineConfig, PromptRenderContext, PromptTemplates,
+    SOURCE_KIND_GITHUB_ISSUE, ServerConfig, StageAgentSpec, StageKind, StoreUploadError,
+    SubmitDecisionsRequest, UpdateRepositoryRequest, WaitExternalRequest, WorkItem, WorkItemStatus,
+    WorkspaceState, check_port_available, detect_image_format, is_valid_stored_image_name,
+    mime_type_for_image_name, render_stage_prompt, save_bootstrap_config, stage_output_json_schema,
+    store_uploaded_image, validate_host, validate_port,
 };
 use flowbench_git::verify_local_repo;
 use flowbench_github::{probe_gh_status, verify_webhook_signature};
@@ -130,7 +129,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<Json<T>, ApiError>;
+pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
@@ -138,6 +137,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/doctor", get(get_doctor))
         .route("/agents/catalog", get(get_agents_catalog))
         .route("/agents/preview-command", post(preview_agent_command))
+        .route(
+            "/agents/cooldowns",
+            get(list_agent_cooldowns).delete(clear_all_agent_cooldowns),
+        )
+        .route(
+            "/agents/cooldowns/{key}",
+            axum::routing::delete(clear_agent_cooldown),
+        )
         .route("/repos", get(list_repos).post(create_repo))
         .route("/repos/preview-query", post(preview_repo_query))
         .route(
@@ -177,6 +184,7 @@ pub fn build_router(state: AppState) -> Router {
             post(upload_image).layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES)),
         )
         .route("/uploads/{name}", get(get_uploaded_image))
+        .merge(crate::imports::routes())
         .route("/runs/{run_id}/logs", get(get_run_logs))
         .route("/runs/{run_id}/open-terminal", post(open_run_terminal))
         .route("/notifications", get(list_notifications))
@@ -339,11 +347,19 @@ async fn get_health(State(state): State<AppState>) -> ApiResult<Value> {
         .iter()
         .filter(|i| i.status == WorkItemStatus::WaitingExternal)
         .count();
+    let waiting_quota_count = items
+        .iter()
+        .filter(|i| i.status == WorkItemStatus::WaitingQuota)
+        .count();
     let paused_by_user_count = items
         .iter()
         .filter(|i| i.status == WorkItemStatus::PausedByUser)
         .count();
     let unread_notifications = state.store.count_unread_notifications().unwrap_or(0);
+    let active_cooldowns = state
+        .store
+        .list_active_agent_cooldowns(Utc::now())
+        .unwrap_or_default();
 
     Ok(Json(json!({
         "status": "ok",
@@ -359,9 +375,11 @@ async fn get_health(State(state): State<AppState>) -> ApiResult<Value> {
             "running": running_count,
             "paused_for_decision": blocker_count,
             "waiting_external": waiting_external_count,
+            "waiting_quota": waiting_quota_count,
             "paused_by_user": paused_by_user_count,
             "awaiting_approval": awaiting_approval_count,
             "unread_notifications": unread_notifications,
+            "active_cooldowns": active_cooldowns.len(),
         },
         "timestamp": Utc::now().to_rfc3339(),
     })))
@@ -370,8 +388,9 @@ async fn get_health(State(state): State<AppState>) -> ApiResult<Value> {
 async fn get_doctor(State(state): State<AppState>) -> ApiResult<Value> {
     let cfg = state.current_server_config();
     let general = state.store.get_general_settings()?;
-    let (gh, agents) = tokio::join!(
+    let (gh, feishu, agents) = tokio::join!(
         probe_gh_status(),
+        state.imports.lark_status(),
         probe_agent_catalog_with_proxies(
             &general.agent_binary_overrides,
             &general.agent_proxy,
@@ -397,6 +416,7 @@ async fn get_doctor(State(state): State<AppState>) -> ApiResult<Value> {
             "journal_mode": journal_mode,
         },
         "github": gh,
+        "feishu": feishu,
         "agents": agents,
         "system_proxy": system_proxy,
         "agent_proxy": general.agent_proxy,
@@ -424,6 +444,34 @@ async fn get_agents_catalog(
     )
     .await;
     Ok(Json(json!({ "agents": agents })))
+}
+
+async fn list_agent_cooldowns(State(state): State<AppState>) -> ApiResult<Value> {
+    let now = Utc::now();
+    let _ = state.store.prune_expired_agent_cooldowns(now);
+    let cooldowns = state.store.list_active_agent_cooldowns(now)?;
+    Ok(Json(json!({ "cooldowns": cooldowns })))
+}
+
+async fn clear_agent_cooldown(
+    State(state): State<AppState>,
+    AxumPath(key): AxumPath<String>,
+) -> ApiResult<Value> {
+    let cleared = state.orchestrator.clear_agent_cooldown(&key)?;
+    let cooldowns = state.store.list_active_agent_cooldowns(Utc::now())?;
+    Ok(Json(json!({
+        "cleared": cleared,
+        "key": key,
+        "cooldowns": cooldowns,
+    })))
+}
+
+async fn clear_all_agent_cooldowns(State(state): State<AppState>) -> ApiResult<Value> {
+    let cleared_count = state.orchestrator.clear_all_agent_cooldowns()?;
+    Ok(Json(json!({
+        "cleared_count": cleared_count,
+        "cooldowns": [],
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -516,6 +564,7 @@ async fn update_repo(
         }
     }
     let repo = state.store.update_repository(&id, req)?;
+    state.orchestrator.notify_cooldowns_or_pipeline_changed();
     Ok(Json(serde_json::to_value(repo).unwrap_or(json!({}))))
 }
 
@@ -907,45 +956,25 @@ async fn upload_image(
     Query(q): Query<UploadImageQuery>,
     body: Bytes,
 ) -> ApiResult<Value> {
-    if body.is_empty() {
-        return Err(ApiError::bad_request("上传图片内容不能为空"));
-    }
-    if body.len() > MAX_IMAGE_UPLOAD_BYTES {
-        return Err(ApiError::bad_request(format!(
-            "图片大小不能超过 {} MB",
-            MAX_IMAGE_UPLOAD_BYTES / (1024 * 1024)
-        )));
-    }
-
-    let format = detect_image_format(&body).ok_or_else(|| {
-        ApiError::bad_request("不支持的图片格式，仅支持 PNG、JPEG、GIF 或 WebP 图片")
-    })?;
-
     let header_filename = headers
         .get("x-filename")
         .and_then(|v| v.to_str().ok())
         .map(percent_decode_header_filename);
     let raw_name = header_filename.as_deref().or(q.filename.as_deref());
-    let display_name = sanitize_display_filename(raw_name, format.extension());
-    let stored_name = build_stored_image_name(Some(&display_name), format.extension());
-
-    let uploads_dir = state.paths.uploads_dir();
-    fs::create_dir_all(&uploads_dir)
-        .map_err(|e| ApiError::internal(format!("创建图片上传目录失败: {e}")))?;
-
-    let stored_path = uploads_dir.join(&stored_name);
-    fs::write(&stored_path, &body)
-        .map_err(|e| ApiError::internal(format!("保存上传图片失败: {e}")))?;
-
-    let canonical_path = fs::canonicalize(&stored_path).unwrap_or(stored_path);
+    let stored = store_uploaded_image(&state.paths.uploads_dir(), &body, raw_name).map_err(
+        |err| match err {
+            StoreUploadError::Rejected(msg) => ApiError::bad_request(msg),
+            StoreUploadError::Io(e) => ApiError::internal(format!("保存上传图片失败: {e}")),
+        },
+    )?;
 
     Ok(Json(json!({
-        "id": stored_name,
-        "filename": display_name,
-        "stored_name": stored_name,
-        "path": canonical_path.to_string_lossy(),
-        "url": format!("{UPLOAD_API_PREFIX}{stored_name}"),
-        "mime_type": format.mime_type(),
+        "id": stored.stored_name,
+        "filename": stored.filename,
+        "stored_name": stored.stored_name,
+        "path": stored.path.to_string_lossy(),
+        "url": stored.url(),
+        "mime_type": stored.mime_type,
         "size_bytes": body.len(),
     })))
 }
@@ -1352,6 +1381,7 @@ async fn put_pipeline_settings(
     Json(cfg): Json<PipelineConfig>,
 ) -> ApiResult<PipelineConfig> {
     state.store.set_pipeline_config(&cfg)?;
+    state.orchestrator.notify_cooldowns_or_pipeline_changed();
     Ok(Json(cfg))
 }
 

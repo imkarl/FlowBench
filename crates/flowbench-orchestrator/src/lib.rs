@@ -7,26 +7,29 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use chrono::{DateTime, Local, LocalResult, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, LocalResult, NaiveTime, TimeZone, Utc};
 use flowbench_agent::{
-    AgentRunOptions, CommandBuildInput, RunOutcomeKind, RunnerNotification, StopReason,
-    build_agent_command, run_agent_process,
+    AgentRunOptions, CommandBuildInput, RateLimitDiagnostics, RunOutcomeKind, RunnerNotification,
+    StopReason, build_agent_command, extract_run_handoff_from_artifacts, run_agent_process,
+    write_worktree_handoff_transcript,
 };
 use flowbench_core::{
-    AgentKind, BatchActionResult, BatchArchiveResult, BatchDeleteResult, BatchUnarchiveResult,
-    BlockerCategory, BlockerOption, BlockerSeverity, BlockerSpec, CheckpointKind, CheckpointSource,
-    CreateProblemRequest, DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD, DecisionBlocker, EffortRiskLevel,
-    FlowBenchEvent, FlowBenchPaths, HandoffContext, InitialSyncMode, IntegrateHandoff,
-    IntegrationContext, IntegrationStrategy, IssueContext, Notification, NotificationKind,
-    NotificationSeverity, PermissionMode, PolicyContext, ProgressPayload, PromptRenderContext,
-    RepoContext, ResumeTarget, SessionStrategy, StageKind, StageRunStatus, SubmitDecisionsRequest,
-    UploadGcReport, VerifyHandoff, WaitExternalRequest, WorkItem, WorkItemCleanupResult,
-    WorkItemIntegration, WorkItemStatus, WorkspaceContext, compute_overall_progress,
-    derive_problem_title, extract_referenced_upload_names_with_canonical,
-    format_user_decisions_markdown, is_valid_stored_image_name, make_branch_name_for_source,
-    new_id, plan_auto_resolved_blockers, prepare_worktree_attachments, remove_uploaded_image_if_safe,
-    render_auto_continue_prompt, render_auto_finalize_prompt, render_stage_prompt,
-    resolve_commit_conventions, stage_output_json_schema, upload_file_age,
+    AgentCooldown, AgentKind, BatchActionResult, BatchArchiveResult, BatchDeleteResult,
+    BatchUnarchiveResult, BlockerCategory, BlockerOption, BlockerSeverity, BlockerSpec,
+    CheckpointKind, CheckpointSource, CreateProblemRequest, DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD,
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, DecisionBlocker, EffortRiskLevel, FlowBenchEvent,
+    FlowBenchPaths, HandoffContext, InitialSyncMode, IntegrateHandoff, IntegrationContext,
+    IntegrationStrategy, IssueContext, MidStageWorkspaceSnapshot, Notification, NotificationKind,
+    NotificationSeverity, PermissionMode, PolicyContext, PriorAttemptHandoff, ProgressPayload,
+    PromptRenderContext, RepoContext, ResumeTarget, SessionStrategy, StageAgentSpec, StageKind,
+    StageRunStatus, SubmitDecisionsRequest, UploadGcReport, VerifyHandoff, WaitExternalRequest,
+    WorkItem, WorkItemCleanupResult, WorkItemIntegration, WorkItemStatus, WorkspaceContext,
+    compute_overall_progress, derive_problem_title,
+    extract_referenced_upload_names_with_canonical, format_user_decisions_markdown,
+    is_valid_stored_image_name, make_branch_name_for_source, new_id, plan_auto_resolved_blockers,
+    prepare_worktree_attachments, remove_uploaded_image_if_safe, render_auto_continue_prompt,
+    render_auto_finalize_prompt, render_rate_limit_handoff_section, render_stage_prompt,
+    resolve_commit_conventions, spec_candidate_key, stage_output_json_schema, upload_file_age,
 };
 use flowbench_git::{
     ExternalMergeCheck, LandOutcome, WorktreeDiff, abort_worktree_integration,
@@ -49,6 +52,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
+
+pub mod imports;
 
 const MAX_REPLAY_EVENTS: usize = 500;
 const MAX_AUTO_INTEGRATE_BRANCH_MOVED_RETRIES: u32 = 5;
@@ -216,6 +221,7 @@ pub struct Orchestrator {
     manually_resumed: Arc<Mutex<HashSet<String>>>,
     wake_tx: mpsc::UnboundedSender<()>,
     wake_rx: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<()>>>>,
+    cooldown_wake_tx: broadcast::Sender<()>,
     grace_period: Duration,
     sse_clients: Arc<AtomicUsize>,
     shutting_down: Arc<AtomicBool>,
@@ -227,6 +233,7 @@ impl Orchestrator {
     pub fn new(store: Store, paths: FlowBenchPaths, github: GitHubClient) -> Self {
         let (event_tx, _) = broadcast::channel(1024);
         let (wake_tx, wake_rx) = mpsc::unbounded_channel();
+        let (cooldown_wake_tx, _) = broadcast::channel(64);
         Self {
             store,
             paths,
@@ -238,6 +245,7 @@ impl Orchestrator {
             manually_resumed: Arc::new(Mutex::new(HashSet::new())),
             wake_tx,
             wake_rx: Arc::new(tokio::sync::Mutex::new(Some(wake_rx))),
+            cooldown_wake_tx,
             grace_period: Duration::from_secs(5),
             sse_clients: Arc::new(AtomicUsize::new(0)),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -322,6 +330,259 @@ impl Orchestrator {
 
     pub fn wake_dispatcher(&self) {
         let _ = self.wake_tx.send(());
+    }
+
+    pub fn subscribe_cooldown_wake(&self) -> broadcast::Receiver<()> {
+        self.cooldown_wake_tx.subscribe()
+    }
+
+    pub fn notify_cooldowns_or_pipeline_changed(&self) {
+        let now = Utc::now();
+        let active = self
+            .store
+            .list_active_agent_cooldowns(now)
+            .unwrap_or_default();
+        self.emit_event(
+            "agent_cooldowns_updated",
+            None,
+            None,
+            json!({ "cooldowns": active }),
+        );
+        let _ = self.cooldown_wake_tx.send(());
+        self.wake_dispatcher();
+    }
+
+    pub fn record_agent_rate_limit(
+        &self,
+        spec: &StageAgentSpec,
+        rl: &RateLimitDiagnostics,
+        work_item_id: Option<&str>,
+    ) -> OrchResult<AgentCooldown> {
+        let now = Utc::now();
+        let (resets_at, exact) = match rl.resets_at {
+            Some(ts) if ts > now => (ts, true),
+            Some(_) => (now + ChronoDuration::seconds(60), false),
+            None => (
+                now + ChronoDuration::seconds(DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
+                false,
+            ),
+        };
+        let saved = self.store.upsert_agent_cooldown(
+            &spec.agent,
+            rl.scope,
+            spec.model.as_deref(),
+            &rl.reason,
+            resets_at,
+            exact,
+            work_item_id,
+        )?;
+        let active = self
+            .store
+            .list_active_agent_cooldowns(now)
+            .unwrap_or_default();
+        self.emit_event(
+            "agent_cooldowns_updated",
+            work_item_id,
+            None,
+            json!({ "cooldowns": active }),
+        );
+        Ok(saved)
+    }
+
+    pub fn clear_agent_cooldown(&self, key: &str) -> OrchResult<bool> {
+        let cleared = self.store.delete_agent_cooldown(key)?;
+        self.notify_cooldowns_or_pipeline_changed();
+        Ok(cleared)
+    }
+
+    pub fn clear_all_agent_cooldowns(&self) -> OrchResult<usize> {
+        let cleared = self.store.clear_all_agent_cooldowns()?;
+        self.notify_cooldowns_or_pipeline_changed();
+        Ok(cleared)
+    }
+
+    pub fn select_next_candidate<'a>(
+        &self,
+        candidates: &'a [StageAgentSpec],
+        tried_keys: &HashSet<String>,
+        cooldowns: &[AgentCooldown],
+    ) -> Option<(usize, &'a StageAgentSpec)> {
+        candidates.iter().enumerate().find(|(_, spec)| {
+            let key = spec_candidate_key(spec);
+            !tried_keys.contains(&key) && !cooldowns.iter().any(|c| c.matches_spec(spec))
+        })
+    }
+
+    pub fn earliest_candidate_reset(
+        &self,
+        candidates: &[StageAgentSpec],
+        cooldowns: &[AgentCooldown],
+    ) -> DateTime<Utc> {
+        cooldowns
+            .iter()
+            .filter(|c| candidates.iter().any(|spec| c.matches_spec(spec)))
+            .map(|c| c.resets_at)
+            .min()
+            .unwrap_or_else(|| Utc::now() + ChronoDuration::seconds(60))
+    }
+
+    fn wake_ready_quota_work_items(&self, now: DateTime<Utc>) {
+        let Ok(waiting_items) = self.store.list_waiting_quota_work_items() else {
+            return;
+        };
+        if waiting_items.is_empty() {
+            return;
+        }
+        let active_cooldowns = self
+            .store
+            .list_active_agent_cooldowns(now)
+            .unwrap_or_default();
+        let Ok(global_pipeline) = self.store.get_pipeline_config() else {
+            return;
+        };
+
+        for item in waiting_items {
+            let Ok(repo) = self.store.get_repository(&item.repo_id) else {
+                continue;
+            };
+            let pipeline = global_pipeline.merge_override(repo.pipeline_override.as_ref());
+            let target_stage = item
+                .paused_from_stage
+                .as_deref()
+                .or(item.current_stage.as_deref())
+                .and_then(StageKind::from_db_str)
+                .or_else(|| pipeline.first_enabled_stage());
+            let candidates = target_stage
+                .map(|s| pipeline.stage(s).candidate_specs())
+                .unwrap_or_default();
+            let has_ready = candidates
+                .iter()
+                .any(|spec| !active_cooldowns.iter().any(|c| c.matches_spec(spec)));
+
+            if has_ready {
+                if let Ok(Some(woken)) = self.store.wake_waiting_quota_work_item(
+                    &item.id,
+                    "候选 Agent 限额冷却已恢复，自动重新入队继续执行",
+                ) {
+                    let stage_label = target_stage
+                        .map(|s| s.display_name())
+                        .unwrap_or("当前");
+                    if let Ok(cp) = self.store.add_checkpoint(
+                        &item.id,
+                        None,
+                        CheckpointSource::Orchestrator,
+                        CheckpointKind::StateChange,
+                        Some(woken.overall_progress),
+                        "限额冷却已解除，自动唤醒任务继续执行",
+                        Some(&format!("将自动从 {stage_label} 阶段接续执行")),
+                    ) {
+                        self.emit_event(
+                            "checkpoint_created",
+                            Some(&item.id),
+                            None,
+                            serde_json::to_value(&cp).unwrap_or(json!({})),
+                        );
+                    }
+                    self.emit_event(
+                        "work_item_updated",
+                        Some(&item.id),
+                        None,
+                        serde_json::to_value(&woken).unwrap_or(json!({})),
+                    );
+                }
+            } else if item.quota_wait_until.is_none_or(|t| t <= now) {
+                let next_reset = self.earliest_candidate_reset(&candidates, &active_cooldowns);
+                let stage_label = target_stage
+                    .map(|s| s.display_name())
+                    .unwrap_or("当前");
+                let summary = format!(
+                    "{stage_label} 阶段所有候选 Agent 均处于限额冷却，预计 {} 自动恢复继续执行",
+                    format_local_reset_time(next_reset)
+                );
+                if let Ok(updated) = self.store.mark_work_item_waiting_quota(
+                    &item.id,
+                    target_stage.map(|s| s.as_str()),
+                    item.overall_progress,
+                    next_reset,
+                    &summary,
+                ) {
+                    self.emit_event(
+                        "work_item_updated",
+                        Some(&item.id),
+                        None,
+                        serde_json::to_value(&updated).unwrap_or(json!({})),
+                    );
+                }
+            }
+        }
+    }
+
+    fn enter_waiting_quota(
+        &self,
+        work_item_id: &str,
+        stage: StageKind,
+        overall_progress: i32,
+        wait_until: DateTime<Utc>,
+        candidates: &[StageAgentSpec],
+        cooldowns: &[AgentCooldown],
+    ) -> OrchResult<WorkItem> {
+        let reset_label = format_local_reset_time(wait_until);
+        let summary = format!(
+            "{} 阶段所有候选 Agent（共 {} 个）均处于限额冷却，预计 {} 自动恢复继续执行",
+            stage.display_name(),
+            candidates.len(),
+            reset_label
+        );
+        let detail_lines: Vec<String> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                let model = spec.model.as_deref().unwrap_or("default");
+                let matching = cooldowns.iter().find(|c| c.matches_spec(spec));
+                match matching {
+                    Some(cd) => format!(
+                        "#{} {} ({}) — 冷却至 {}（{}）",
+                        i + 1,
+                        spec.agent.display_name(),
+                        model,
+                        format_local_reset_time(cd.resets_at),
+                        cd.reason
+                    ),
+                    None => format!("#{} {} ({}) — 刚刚触发限额", i + 1, spec.agent.display_name(), model),
+                }
+            })
+            .collect();
+        let detail = detail_lines.join("\n");
+        let updated = self.store.mark_work_item_waiting_quota(
+            work_item_id,
+            Some(stage.as_str()),
+            overall_progress,
+            wait_until,
+            &summary,
+        )?;
+        if let Ok(cp) = self.store.add_checkpoint(
+            work_item_id,
+            None,
+            CheckpointSource::Orchestrator,
+            CheckpointKind::Warning,
+            Some(overall_progress),
+            &format!("全部候选 Agent 均已限额，预计 {reset_label} 自动恢复"),
+            Some(&detail),
+        ) {
+            self.emit_event(
+                "checkpoint_created",
+                Some(work_item_id),
+                None,
+                serde_json::to_value(&cp).unwrap_or(json!({})),
+            );
+        }
+        self.emit_event(
+            "work_item_updated",
+            Some(work_item_id),
+            None,
+            serde_json::to_value(&updated).unwrap_or(json!({})),
+        );
+        Ok(updated)
     }
 
     /// Gracefully interrupts all running agent process groups before daemon shutdown/restart so
@@ -563,7 +824,26 @@ impl Orchestrator {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
+        let now = Utc::now();
+        if let Ok(pruned) = self.store.prune_expired_agent_cooldowns(now)
+            && pruned > 0
+        {
+            let active = self
+                .store
+                .list_active_agent_cooldowns(now)
+                .unwrap_or_default();
+            self.emit_event(
+                "agent_cooldowns_updated",
+                None,
+                None,
+                json!({ "cooldowns": active }),
+            );
+            let _ = self.cooldown_wake_tx.send(());
+        }
         let scheduler_paused = self.store.is_scheduler_paused().unwrap_or(false);
+        if !scheduler_paused {
+            self.wake_ready_quota_work_items(now);
+        }
         let max_concurrency = self
             .store
             .get_general_settings()
@@ -1076,7 +1356,7 @@ impl Orchestrator {
         let item = self.store.create_problem_work_item(
             CreateProblemInput {
                 repo_id: repo.id,
-                title: title.clone(),
+                title,
                 body: description,
                 author,
                 labels,
@@ -1085,23 +1365,28 @@ impl Orchestrator {
             "已添加问题描述，等待进入自动化流水线",
         )?;
 
+        self.announce_new_problem(&item, "已添加问题描述并进入自动化流水线");
+        Ok(item)
+    }
+
+    /// Records and broadcasts a freshly created `problem` work item and wakes the dispatcher.
+    fn announce_new_problem(&self, item: &WorkItem, checkpoint: &str) {
         let _ = self.store.add_checkpoint(
             &item.id,
             None,
             CheckpointSource::User,
             CheckpointKind::StateChange,
             Some(0),
-            "已添加问题描述并进入自动化流水线",
-            Some(&title),
+            checkpoint,
+            Some(&item.title),
         );
         self.emit_event(
             "work_item_updated",
             Some(&item.id),
             None,
-            serde_json::to_value(&item).unwrap_or(json!({})),
+            serde_json::to_value(item).unwrap_or(json!({})),
         );
         self.wake_dispatcher();
-        Ok(item)
     }
 
     /// Triggers a GitHub issue by repository ID (or `owner/name`) and issue number.
@@ -1189,6 +1474,40 @@ impl Orchestrator {
             .status
             .can_manual_resume()
             .map_err(|msg| OrchestratorError::Conflict(msg.to_string()))?;
+
+        // If the user explicitly resumes a `waiting_quota` task early, clear active cooldowns
+        // blocking that stage's candidates so the task actually retries immediately instead of
+        // bouncing straight back to `waiting_quota`.
+        if current.status == WorkItemStatus::WaitingQuota
+            && let Ok(repo) = self.store.get_repository(&current.repo_id)
+            && let Ok(global_pipeline) = self.store.get_pipeline_config()
+        {
+            let pipeline = global_pipeline.merge_override(repo.pipeline_override.as_ref());
+            if let Some(stage) = current
+                .paused_from_stage
+                .as_deref()
+                .or(current.current_stage.as_deref())
+                .and_then(StageKind::from_db_str)
+                .or_else(|| pipeline.first_enabled_stage())
+            {
+                let candidates = pipeline.stage(stage).candidate_specs();
+                let active = self
+                    .store
+                    .list_active_agent_cooldowns(Utc::now())
+                    .unwrap_or_default();
+                let mut cleared_any = false;
+                for cd in active {
+                    if candidates.iter().any(|spec| cd.matches_spec(spec))
+                        && self.store.delete_agent_cooldown(&cd.key).unwrap_or(false)
+                    {
+                        cleared_any = true;
+                    }
+                }
+                if cleared_any {
+                    self.notify_cooldowns_or_pipeline_changed();
+                }
+            }
+        }
 
         let updated = self.store.mark_work_item_resumed_by_user(work_item_id)?;
         // Allow this single resumed task to execute even if global scheduler is currently paused.
@@ -1592,7 +1911,8 @@ impl Orchestrator {
         uploads_dir: &Path,
         canonical_uploads: Option<&Path>,
     ) -> OrchResult<HashSet<String>> {
-        let bodies = self.store.list_all_work_item_bodies()?;
+        let mut bodies = self.store.list_all_work_item_bodies()?;
+        bodies.extend(self.store.list_open_import_row_documents()?);
         let mut referenced = HashSet::new();
         for body in bodies {
             referenced.extend(extract_referenced_upload_names_with_canonical(
@@ -1691,6 +2011,9 @@ impl Orchestrator {
     /// Disk entries are snapshotted *before* reading SQLite work-item bodies so any task submitted
     /// concurrently during the scan is guaranteed to be seen as referenced.
     pub async fn gc_orphan_uploads(&self, min_age: Duration) -> OrchResult<UploadGcReport> {
+        // Abandoned imports would otherwise keep their images alive forever.
+        self.store
+            .delete_import_sessions_before(Utc::now() - imports::IMPORT_SESSION_TTL)?;
         let uploads_dir = self.paths.uploads_dir();
         if !uploads_dir.is_dir() {
             return Ok(UploadGcReport::default());
@@ -3562,7 +3885,7 @@ impl Orchestrator {
         let work_item = self.store.get_work_item(work_item_id)?;
         let repo = self.store.get_repository(&work_item.repo_id)?;
         let global_pipeline = self.store.get_pipeline_config()?;
-        let pipeline = global_pipeline.merge_override(repo.pipeline_override.as_ref());
+        let mut pipeline = global_pipeline.merge_override(repo.pipeline_override.as_ref());
         let templates = self.store.get_prompt_templates()?;
         let general = self.store.get_general_settings()?;
 
@@ -3756,8 +4079,15 @@ impl Orchestrator {
                 return Ok(());
             }
 
-            let stage_cfg = pipeline.stage(stage);
-            if stage != StageKind::Integrate && !stage_cfg.enabled {
+            // Refresh effective pipeline config on each stage so live Agent priority edits apply immediately
+            let fresh_repo = self.store.get_repository(&repo.id)?;
+            pipeline = self
+                .store
+                .get_pipeline_config()?
+                .merge_override(fresh_repo.pipeline_override.as_ref());
+
+            let stage_cfg_pre = pipeline.stage(stage).clone();
+            if stage != StageKind::Integrate && !stage_cfg_pre.enabled {
                 current_stage = pipeline.next_enabled_stage(stage);
                 continue;
             }
@@ -3768,6 +4098,36 @@ impl Orchestrator {
                 WorkItemStatus::PausedByUser | WorkItemStatus::Cancelled
             ) {
                 return Ok(());
+            }
+
+            // Pre-check candidate availability before running Integrate git prep or spawning
+            {
+                let initial_candidates = stage_cfg_pre.candidate_specs();
+                let active_cooldowns = self.store.list_active_agent_cooldowns(Utc::now())?;
+                let empty_tried = HashSet::new();
+                if self
+                    .select_next_candidate(&initial_candidates, &empty_tried, &active_cooldowns)
+                    .is_none()
+                {
+                    let wait_until =
+                        self.earliest_candidate_reset(&initial_candidates, &active_cooldowns);
+                    let overall_wait = compute_overall_progress(
+                        &pipeline,
+                        true,
+                        &completed_stages,
+                        Some(stage),
+                        0,
+                    );
+                    self.enter_waiting_quota(
+                        work_item_id,
+                        stage,
+                        overall_wait,
+                        wait_until,
+                        &initial_candidates,
+                        &active_cooldowns,
+                    )?;
+                    return Ok(());
+                }
             }
 
             // Stage 5 (Integrate): prepare git rebase/merge in isolated worktree (or fast-path land retry)
@@ -3994,208 +4354,305 @@ impl Orchestrator {
                 active_integration = Some(saved_integration);
             }
 
-            let overall_start =
-                compute_overall_progress(&pipeline, true, &completed_stages, Some(stage), 0);
-            let updated = self.store.update_work_item_state(
-                work_item_id,
-                stage.active_status(),
-                Some(stage.as_str()),
-                overall_start,
-                &format!("正在执行 {} 阶段...", stage.display_name()),
-            )?;
-            self.emit_event(
-                "work_item_updated",
-                Some(work_item_id),
-                None,
-                serde_json::to_value(&updated).unwrap_or(json!({})),
-            );
+            let mut tried_candidate_keys: HashSet<String> = HashSet::new();
+            let (run_id, attempt, res, auto_finalize_failure, stage_cfg) = 'candidate_attempt: loop {
+                if *stop_rx.borrow() != StopReason::None {
+                    return Ok(());
+                }
 
-            // Prepare stage run metadata & artifact paths
-            let run_id = new_id();
-            let attempt = self.store.next_stage_attempt(work_item_id, stage)?;
-            let artifact_dir = self
-                .paths
-                .work_item_artifacts_dir(work_item_id)
-                .join(&run_id);
-            fs::create_dir_all(&artifact_dir)?;
+                let fresh_repo = self.store.get_repository(&repo.id)?;
+                pipeline = self
+                    .store
+                    .get_pipeline_config()?
+                    .merge_override(fresh_repo.pipeline_override.as_ref());
+                let stage_cfg = pipeline.stage(stage).clone();
+                let candidates = stage_cfg.candidate_specs();
+                let active_cooldowns = self.store.list_active_agent_cooldowns(Utc::now())?;
 
-            let l3_run_dir = wt_path.join(".flowbench").join("runs").join(&run_id);
-            fs::create_dir_all(&l3_run_dir)?;
-            let progress_file = l3_run_dir.join("progress.json");
+                let Some((cand_idx, chosen_spec)) = self.select_next_candidate(
+                    &candidates,
+                    &tried_candidate_keys,
+                    &active_cooldowns,
+                ) else {
+                    let wait_until = self.earliest_candidate_reset(&candidates, &active_cooldowns);
+                    let overall_wait = compute_overall_progress(
+                        &pipeline,
+                        true,
+                        &completed_stages,
+                        Some(stage),
+                        0,
+                    );
+                    self.enter_waiting_quota(
+                        work_item_id,
+                        stage,
+                        overall_wait,
+                        wait_until,
+                        &candidates,
+                        &active_cooldowns,
+                    )?;
+                    return Ok(());
+                };
+                let active_spec = chosen_spec.clone();
+                let active_cand_key = spec_candidate_key(&active_spec);
+                let total_candidates = candidates.len();
 
-            // Assemble HandoffContext including ALL resolved user decisions!
-            let all_blockers = self.store.list_blockers(work_item_id, false)?;
-            let user_decisions_md = format_user_decisions_markdown(&all_blockers);
+                let overall_start =
+                    compute_overall_progress(&pipeline, true, &completed_stages, Some(stage), 0);
+                let running_summary = if cand_idx > 0 {
+                    let model_note = active_spec
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|m| format!(" / {m}"))
+                        .unwrap_or_default();
+                    format!(
+                        "正在执行 {} 阶段（备选 #{}: {}{}）...",
+                        stage.display_name(),
+                        cand_idx + 1,
+                        active_spec.agent.display_name(),
+                        model_note
+                    )
+                } else {
+                    format!("正在执行 {} 阶段...", stage.display_name())
+                };
+                let updated = self.store.update_work_item_state(
+                    work_item_id,
+                    stage.active_status(),
+                    Some(stage.as_str()),
+                    overall_start,
+                    &running_summary,
+                )?;
+                self.emit_event(
+                    "work_item_updated",
+                    Some(work_item_id),
+                    None,
+                    serde_json::to_value(&updated).unwrap_or(json!({})),
+                );
 
-            let analysis_handoff = self
-                .store
-                .latest_succeeded_handoff(work_item_id, StageKind::Analysis)?
-                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
-                .unwrap_or_default();
-            let plan_handoff = self
-                .store
-                .latest_succeeded_handoff(work_item_id, StageKind::Plan)?
-                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
-                .unwrap_or_default();
-            let implement_handoff = self
-                .store
-                .latest_succeeded_handoff(work_item_id, StageKind::Implement)?
-                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
-                .unwrap_or_default();
+                // Prepare stage run metadata & artifact paths
+                let run_id = new_id();
+                let attempt = self.store.next_stage_attempt(work_item_id, stage)?;
+                let artifact_dir = self
+                    .paths
+                    .work_item_artifacts_dir(work_item_id)
+                    .join(&run_id);
+                fs::create_dir_all(&artifact_dir)?;
 
-            let allow_code_edits = matches!(
-                stage_cfg.spec.permission_mode,
-                PermissionMode::WorkspaceWrite | PermissionMode::AutoApprove
-            );
+                let l3_run_dir = wt_path.join(".flowbench").join("runs").join(&run_id);
+                fs::create_dir_all(&l3_run_dir)?;
+                let progress_file = l3_run_dir.join("progress.json");
 
-            let prepared_attachments = prepare_worktree_attachments(
-                &latest_item.body,
-                &self.paths.uploads_dir(),
-                &wt_path,
-            );
-            let attachment_rel_paths: Vec<String> = prepared_attachments
-                .attachments
-                .iter()
-                .map(|a| a.worktree_rel_path.clone())
-                .collect();
-            let attachment_abs_paths: Vec<PathBuf> = prepared_attachments
-                .attachments
-                .iter()
-                .map(|a| a.worktree_abs_path.clone())
-                .collect();
+                // Assemble HandoffContext including ALL resolved user decisions!
+                let all_blockers = self.store.list_blockers(work_item_id, false)?;
+                let user_decisions_md = format_user_decisions_markdown(&all_blockers);
 
-            let render_ctx = PromptRenderContext {
-                issue: IssueContext {
-                    source_kind: latest_item.source_kind.clone(),
-                    display_ref: latest_item.display_ref(),
-                    is_problem: latest_item.is_problem(),
-                    number: latest_item.external_number,
-                    title: latest_item.title.clone(),
-                    body: prepared_attachments.rewritten_body,
-                    author: latest_item.author.clone(),
-                    assignees: latest_item.assignees.clone(),
-                    labels: latest_item.labels.clone(),
-                    url: latest_item.html_url.clone(),
-                    comments: issue_comments_text.clone(),
-                    attachments: attachment_rel_paths,
-                },
-                repo: RepoContext {
-                    full_name: repo.full_name(),
-                    default_branch: repo.default_branch.clone(),
-                    local_path: repo.local_repo_path.clone(),
-                    conventions_summary: conventions_summary.clone(),
-                    commit_conventions: commit_conventions.clone(),
-                    commit_conventions_source: commit_conventions_source.clone(),
-                },
-                workspace: WorkspaceContext {
-                    worktree_path: wt_path.to_string_lossy().to_string(),
-                    branch_name: branch_name.clone(),
-                    progress_file: progress_file.to_string_lossy().to_string(),
-                    artifact_dir: artifact_dir.to_string_lossy().to_string(),
-                },
-                handoff: HandoffContext {
-                    analysis: analysis_handoff,
-                    plan: plan_handoff,
-                    implement: implement_handoff,
-                    last_verify_failure: last_verify_failure.clone(),
-                    user_decisions: user_decisions_md,
-                },
-                policy: PolicyContext {
-                    allow_code_edits,
-                    allow_git_commit: pipeline.allow_git_commit,
-                    max_fix_loops: pipeline.max_fix_loops,
-                    current_fix_loop: latest_item.fix_loop_count.max(0) as u32,
-                    auto_resolve_low_risk: pipeline.blocker_policy.auto_resolve_low_risk,
-                },
-                integration: integration_ctx,
-            };
+                let analysis_handoff = self
+                    .store
+                    .latest_succeeded_handoff(work_item_id, StageKind::Analysis)?
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                    .unwrap_or_default();
+                let plan_handoff = self
+                    .store
+                    .latest_succeeded_handoff(work_item_id, StageKind::Plan)?
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                    .unwrap_or_default();
+                let implement_handoff = self
+                    .store
+                    .latest_succeeded_handoff(work_item_id, StageKind::Implement)?
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                    .unwrap_or_default();
 
-            let rendered_prompt = render_stage_prompt(
-                &templates,
-                stage,
-                stage_cfg.prompt_override.as_deref(),
-                &render_ctx,
-            )?;
+                let allow_code_edits = matches!(
+                    active_spec.permission_mode,
+                    PermissionMode::WorkspaceWrite | PermissionMode::AutoApprove
+                );
 
-            let schema_json = stage_output_json_schema(stage);
-            let prev_sid = last_same_agent_session
-                .as_ref()
-                .filter(|(a, _)| a == &stage_cfg.spec.agent)
-                .map(|(_, s)| s.clone());
+                let prepared_attachments = prepare_worktree_attachments(
+                    &latest_item.body,
+                    &self.paths.uploads_dir(),
+                    &wt_path,
+                );
+                let attachment_rel_paths: Vec<String> = prepared_attachments
+                    .attachments
+                    .iter()
+                    .map(|a| a.worktree_rel_path.clone())
+                    .collect();
+                let attachment_abs_paths: Vec<PathBuf> = prepared_attachments
+                    .attachments
+                    .iter()
+                    .map(|a| a.worktree_abs_path.clone())
+                    .collect();
 
-            let built_cmd = build_agent_command(&CommandBuildInput {
-                spec: stage_cfg.spec.clone(),
-                worktree_path: wt_path.clone(),
-                artifact_dir: artifact_dir.clone(),
-                prompt_text: rendered_prompt.clone(),
-                schema_json: Some(schema_json.clone()),
-                previous_session_id: prev_sid,
-                global_binary_overrides: general.agent_binary_overrides.clone(),
-                attachment_paths: attachment_abs_paths,
-            });
+                let mut stage_integration_ctx = integration_ctx.clone();
+                if stage == StageKind::Integrate && !tried_candidate_keys.is_empty() {
+                    stage_integration_ctx.git_status_summary =
+                        git_stdout_trimmed(&wt_path, &["status", "--short"]).await;
+                }
 
-            let stage_run = self.store.create_stage_run(NewStageRun {
-                id: run_id.clone(),
-                work_item_id: work_item_id.to_string(),
-                stage,
-                attempt,
-                agent_kind: stage_cfg.spec.agent.clone(),
-                model: stage_cfg.spec.model.clone(),
-                thinking_level: stage_cfg.spec.thinking_level,
-                permission_mode: stage_cfg.spec.permission_mode,
-                cli_command_redacted: built_cmd.cli_command_redacted.clone(),
-                artifact_dir: artifact_dir.to_string_lossy().to_string(),
-            })?;
+                let render_ctx = PromptRenderContext {
+                    issue: IssueContext {
+                        source_kind: latest_item.source_kind.clone(),
+                        display_ref: latest_item.display_ref(),
+                        is_problem: latest_item.is_problem(),
+                        number: latest_item.external_number,
+                        title: latest_item.title.clone(),
+                        body: prepared_attachments.rewritten_body,
+                        author: latest_item.author.clone(),
+                        assignees: latest_item.assignees.clone(),
+                        labels: latest_item.labels.clone(),
+                        url: latest_item.html_url.clone(),
+                        comments: issue_comments_text.clone(),
+                        attachments: attachment_rel_paths,
+                    },
+                    repo: RepoContext {
+                        full_name: repo.full_name(),
+                        default_branch: repo.default_branch.clone(),
+                        local_path: repo.local_repo_path.clone(),
+                        conventions_summary: conventions_summary.clone(),
+                        commit_conventions: commit_conventions.clone(),
+                        commit_conventions_source: commit_conventions_source.clone(),
+                    },
+                    workspace: WorkspaceContext {
+                        worktree_path: wt_path.to_string_lossy().to_string(),
+                        branch_name: branch_name.clone(),
+                        progress_file: progress_file.to_string_lossy().to_string(),
+                        artifact_dir: artifact_dir.to_string_lossy().to_string(),
+                    },
+                    handoff: HandoffContext {
+                        analysis: analysis_handoff,
+                        plan: plan_handoff,
+                        implement: implement_handoff,
+                        last_verify_failure: last_verify_failure.clone(),
+                        user_decisions: user_decisions_md,
+                    },
+                    policy: PolicyContext {
+                        allow_code_edits,
+                        allow_git_commit: pipeline.allow_git_commit,
+                        max_fix_loops: pipeline.max_fix_loops,
+                        current_fix_loop: latest_item.fix_loop_count.max(0) as u32,
+                        auto_resolve_low_risk: pipeline.blocker_policy.auto_resolve_low_risk,
+                    },
+                    integration: stage_integration_ctx,
+                };
 
-            if let Some(handle) = self
-                .running
-                .lock()
-                .expect("running lock")
-                .get_mut(work_item_id)
-            {
-                handle.active_stage_run_id = Some(run_id.clone());
-            }
+                let mut rendered_prompt = render_stage_prompt(
+                    &templates,
+                    stage,
+                    stage_cfg.prompt_override.as_deref(),
+                    &render_ctx,
+                )?;
 
-            self.emit_event(
-                "stage_run_updated",
-                Some(work_item_id),
-                Some(&run_id),
-                serde_json::to_value(&stage_run).unwrap_or(json!({})),
-            );
-            let _ = self.store.add_checkpoint(
-                work_item_id,
-                Some(&run_id),
-                CheckpointSource::Orchestrator,
-                CheckpointKind::StateChange,
-                Some(overall_start),
-                &format!("开始 {} (第 {} 次尝试)", stage.display_name(), attempt),
-                Some(&built_cmd.cli_command_redacted),
-            );
+                // Attach cross-Agent session handoff context if one or more prior attempts of this
+                // stage made meaningful progress before hitting a rate limit.
+                let mid_stage_handoff_md = self
+                    .collect_mid_stage_rate_limit_handoff(
+                        work_item_id,
+                        stage,
+                        &wt_path,
+                        latest_item.base_commit_sha.as_deref(),
+                    )
+                    .await?;
+                let has_mid_stage_handoff = !mid_stage_handoff_md.is_empty();
+                if has_mid_stage_handoff {
+                    rendered_prompt.push_str(&mid_stage_handoff_md);
+                }
 
-            // Start L3 progress.json file watcher
-            let (l3_tx, mut l3_rx) = mpsc::unbounded_channel::<ProgressPayload>();
-            let l3_watch_file = progress_file.clone();
-            let _l3_watcher: Option<RecommendedWatcher> =
-                notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-                    if res.is_ok()
-                        && let Ok(raw) = fs::read_to_string(&l3_watch_file)
-                        && let Ok(p) = serde_json::from_str::<ProgressPayload>(&raw)
-                    {
-                        let _ = l3_tx.send(p);
-                    }
-                })
-                .ok()
-                .and_then(|mut w| {
-                    w.watch(&l3_run_dir, RecursiveMode::NonRecursive).ok()?;
-                    Some(w)
+                let schema_json = stage_output_json_schema(stage);
+                let prev_sid = if tried_candidate_keys.is_empty() && !has_mid_stage_handoff {
+                    last_same_agent_session
+                        .as_ref()
+                        .filter(|(a, _)| a == &active_spec.agent)
+                        .map(|(_, s)| s.clone())
+                } else {
+                    None
+                };
+
+                let built_cmd = build_agent_command(&CommandBuildInput {
+                    spec: active_spec.clone(),
+                    worktree_path: wt_path.clone(),
+                    artifact_dir: artifact_dir.clone(),
+                    prompt_text: rendered_prompt.clone(),
+                    schema_json: Some(schema_json.clone()),
+                    previous_session_id: prev_sid,
+                    global_binary_overrides: general.agent_binary_overrides.clone(),
+                    attachment_paths: attachment_abs_paths,
                 });
 
-            // Forward runner notifications and L3 progress updates in real time
-            let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<RunnerNotification>();
-            let orch_stream = self.clone();
-            let wi_id_stream = work_item_id.to_string();
-            let run_id_stream = run_id.clone();
-            let agent_stream = stage_cfg.spec.agent.clone();
+                let stage_run = self.store.create_stage_run(NewStageRun {
+                    id: run_id.clone(),
+                    work_item_id: work_item_id.to_string(),
+                    stage,
+                    attempt,
+                    agent_kind: active_spec.agent.clone(),
+                    model: active_spec.model.clone(),
+                    thinking_level: active_spec.thinking_level,
+                    permission_mode: active_spec.permission_mode,
+                    cli_command_redacted: built_cmd.cli_command_redacted.clone(),
+                    artifact_dir: artifact_dir.to_string_lossy().to_string(),
+                })?;
+
+                if let Some(handle) = self
+                    .running
+                    .lock()
+                    .expect("running lock")
+                    .get_mut(work_item_id)
+                {
+                    handle.active_stage_run_id = Some(run_id.clone());
+                }
+
+                self.emit_event(
+                    "stage_run_updated",
+                    Some(work_item_id),
+                    Some(&run_id),
+                    serde_json::to_value(&stage_run).unwrap_or(json!({})),
+                );
+                let start_title = if total_candidates > 1 {
+                    format!(
+                        "开始 {} (第 {} 次尝试 · 优先级 #{}/{}: {})",
+                        stage.display_name(),
+                        attempt,
+                        cand_idx + 1,
+                        total_candidates,
+                        active_spec.agent.display_name()
+                    )
+                } else {
+                    format!("开始 {} (第 {} 次尝试)", stage.display_name(), attempt)
+                };
+                let _ = self.store.add_checkpoint(
+                    work_item_id,
+                    Some(&run_id),
+                    CheckpointSource::Orchestrator,
+                    CheckpointKind::StateChange,
+                    Some(overall_start),
+                    &start_title,
+                    Some(&built_cmd.cli_command_redacted),
+                );
+
+                // Start L3 progress.json file watcher
+                let (l3_tx, mut l3_rx) = mpsc::unbounded_channel::<ProgressPayload>();
+                let l3_watch_file = progress_file.clone();
+                let _l3_watcher: Option<RecommendedWatcher> =
+                    notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+                        if res.is_ok()
+                            && let Ok(raw) = fs::read_to_string(&l3_watch_file)
+                            && let Ok(p) = serde_json::from_str::<ProgressPayload>(&raw)
+                        {
+                            let _ = l3_tx.send(p);
+                        }
+                    })
+                    .ok()
+                    .and_then(|mut w| {
+                        w.watch(&l3_run_dir, RecursiveMode::NonRecursive).ok()?;
+                        Some(w)
+                    });
+
+                // Forward runner notifications and L3 progress updates in real time
+                let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<RunnerNotification>();
+                let orch_stream = self.clone();
+                let wi_id_stream = work_item_id.to_string();
+                let run_id_stream = run_id.clone();
+                let agent_stream = active_spec.agent.clone();
             let pipeline_stream = pipeline.clone();
             let completed_stream = completed_stages.clone();
 
@@ -4348,15 +4805,16 @@ impl Orchestrator {
             );
 
             let effective_proxy = general
-                .effective_proxy_for_agent(&stage_cfg.spec.agent)
+                .effective_proxy_for_agent(&active_spec.agent)
                 .clone();
-            let stage_timeout = Duration::from_secs(stage_cfg.spec.timeout_secs.max(5));
+            let stage_timeout = Duration::from_secs(active_spec.timeout_secs.max(5));
             let stage_started = std::time::Instant::now();
 
             let run_result = run_agent_process(
                 AgentRunOptions {
-                    agent: stage_cfg.spec.agent.clone(),
+                    agent: active_spec.agent.clone(),
                     expected_stage: Some(stage),
+                    output_matcher: None,
                     command: built_cmd,
                     prompt_text: rendered_prompt,
                     schema_json: Some(schema_json.clone()),
@@ -4417,11 +4875,13 @@ impl Orchestrator {
                 let _ = self.store.update_stage_run_session(
                     &run_id,
                     work_item_id,
-                    &stage_cfg.spec.agent,
+                    &active_spec.agent,
                     sid,
                     rcmd,
                 );
-                last_same_agent_session = Some((stage_cfg.spec.agent.clone(), sid.clone()));
+                if res.diagnostics.rate_limit.is_none() {
+                    last_same_agent_session = Some((active_spec.agent.clone(), sid.clone()));
+                }
             }
             if res.input_tokens > 0 || res.output_tokens > 0 || res.cost_usd > 0.0 {
                 let _ = self.store.add_work_item_usage(
@@ -4541,6 +5001,41 @@ impl Orchestrator {
                     return Ok(());
                 }
                 RunOutcomeKind::TimedOut | RunOutcomeKind::Failed => {
+                    // Automatic Agent failover triggers STRICTLY on rate-limit / quota exhaustion.
+                    // Timeouts, permission denials, and general failures stay paused for decision.
+                    if res.outcome == RunOutcomeKind::Failed
+                        && let Some(rl) = res.diagnostics.rate_limit.clone()
+                    {
+                        let err_msg = res
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| rl.reason.clone());
+                        tried_candidate_keys.insert(active_cand_key);
+                        self.handle_rate_limited_stage_run(
+                            work_item_id,
+                            &run_id,
+                            stage,
+                            attempt,
+                            &active_spec,
+                            &candidates,
+                            &tried_candidate_keys,
+                            &rl,
+                            &err_msg,
+                            res.exit_code,
+                            res.input_tokens,
+                            res.output_tokens,
+                            res.cost_usd,
+                            &artifact_dir,
+                            &wt_path,
+                            &progress_file,
+                            latest_item.base_commit_sha.as_deref(),
+                            &pipeline,
+                            &completed_stages,
+                        )
+                        .await?;
+                        continue 'candidate_attempt;
+                    }
+
                     let st = if res.outcome == RunOutcomeKind::TimedOut {
                         StageRunStatus::TimedOut
                     } else {
@@ -4636,7 +5131,7 @@ impl Orchestrator {
                     //   missing terminal JSON without re-editing or re-running long tests.
                     if res.structured_output.is_none()
                         && *stop_rx.borrow() == StopReason::None
-                        && agent_supports_session_resume(&stage_cfg.spec.agent)
+                        && agent_supports_session_resume(&active_spec.agent)
                         && let Some(sid) = res
                             .session_id
                             .as_deref()
@@ -4762,7 +5257,7 @@ impl Orchestrator {
                             );
                         }
 
-                        let mut finalize_spec = stage_cfg.spec.clone();
+                        let mut finalize_spec = active_spec.clone();
                         finalize_spec.session_strategy =
                             SessionStrategy::ContinuePreviousIfSameAgent;
                         let finalize_prompt = if is_continue_mode {
@@ -4855,8 +5350,9 @@ impl Orchestrator {
 
                         let fin_result = run_agent_process(
                             AgentRunOptions {
-                                agent: stage_cfg.spec.agent.clone(),
+                                agent: active_spec.agent.clone(),
                                 expected_stage: Some(stage),
+                                output_matcher: None,
                                 command: finalize_cmd,
                                 prompt_text: finalize_prompt,
                                 schema_json: Some(schema_json.clone()),
@@ -4895,12 +5391,14 @@ impl Orchestrator {
                                     let _ = self.store.update_stage_run_session(
                                         &run_id,
                                         work_item_id,
-                                        &stage_cfg.spec.agent,
+                                        &active_spec.agent,
                                         new_sid,
                                         new_rcmd,
                                     );
-                                    last_same_agent_session =
-                                        Some((stage_cfg.spec.agent.clone(), new_sid.clone()));
+                                    if fin.diagnostics.rate_limit.is_none() {
+                                        last_same_agent_session =
+                                            Some((active_spec.agent.clone(), new_sid.clone()));
+                                    }
                                     res.session_id = Some(new_sid.clone());
                                     res.resume_command = Some(new_rcmd.clone());
                                 }
@@ -5068,6 +5566,36 @@ impl Orchestrator {
                                         });
                                     }
                                     RunOutcomeKind::Failed => {
+                                        if let Some(rl) = fin.diagnostics.rate_limit.clone() {
+                                            let err_msg = fin
+                                                .error_message
+                                                .clone()
+                                                .unwrap_or_else(|| rl.reason.clone());
+                                            tried_candidate_keys.insert(active_cand_key);
+                                            self.handle_rate_limited_stage_run(
+                                                work_item_id,
+                                                &run_id,
+                                                stage,
+                                                attempt,
+                                                &active_spec,
+                                                &candidates,
+                                                &tried_candidate_keys,
+                                                &rl,
+                                                &err_msg,
+                                                fin.exit_code.or(res.exit_code),
+                                                res.input_tokens,
+                                                res.output_tokens,
+                                                res.cost_usd,
+                                                &artifact_dir,
+                                                &wt_path,
+                                                &progress_file,
+                                                latest_item.base_commit_sha.as_deref(),
+                                                &pipeline,
+                                                &completed_stages,
+                                            )
+                                            .await?;
+                                            continue 'candidate_attempt;
+                                        }
                                         auto_finalize_failure = Some(
                                             fin.error_message.unwrap_or_else(|| {
                                                 if is_continue_mode {
@@ -5085,6 +5613,17 @@ impl Orchestrator {
                             }
                         }
                     }
+
+                    break 'candidate_attempt (
+                        run_id,
+                        attempt,
+                        res,
+                        auto_finalize_failure,
+                        stage_cfg,
+                    );
+                }
+            }
+            };
 
                     let Some(output_val) = res.structured_output.clone() else {
                         let tool_err_note = res.diagnostics.format_tool_errors_summary();
@@ -5651,8 +6190,6 @@ impl Orchestrator {
                     } else {
                         current_stage = next;
                     }
-                }
-            }
         }
 
         // All stages finished cleanly -> Awaiting Approval (or optional auto Draft PR)
@@ -6835,5 +7372,276 @@ fn synthesize_max_fix_loop_blocker(
             },
         ],
         allow_custom_input: true,
+    }
+}
+
+impl Orchestrator {
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_rate_limited_stage_run(
+        &self,
+        work_item_id: &str,
+        run_id: &str,
+        stage: StageKind,
+        attempt: i32,
+        active_spec: &StageAgentSpec,
+        candidates: &[StageAgentSpec],
+        tried_candidate_keys: &HashSet<String>,
+        rl: &RateLimitDiagnostics,
+        err_msg: &str,
+        exit_code: Option<i32>,
+        input_tokens: i64,
+        output_tokens: i64,
+        cost_usd: f64,
+        artifact_dir: &Path,
+        wt_path: &Path,
+        progress_file: &Path,
+        base_commit_sha: Option<&str>,
+        pipeline: &flowbench_core::PipelineConfig,
+        completed_stages: &[StageKind],
+    ) -> OrchResult<()> {
+        let stage_progress = self
+            .store
+            .get_stage_run(run_id)
+            .map(|s| s.stage_progress)
+            .unwrap_or(0);
+        let _ = self.store.finish_stage_run(
+            run_id,
+            StageRunStatus::Failed,
+            stage_progress,
+            "触发限额，已冷却",
+            exit_code,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            None,
+            Some(err_msg),
+        )?;
+        let sr = self.store.mark_stage_run_rate_limited(run_id)?;
+        self.emit_event(
+            "stage_run_updated",
+            Some(work_item_id),
+            Some(run_id),
+            serde_json::to_value(&sr).unwrap_or(json!({})),
+        );
+
+        let cooldown = self.record_agent_rate_limit(active_spec, rl, Some(work_item_id))?;
+
+        // Persist a cross-Agent handoff transcript inside `.flowbench/runs/<run_id>/` when this
+        // attempt made meaningful progress or left worktree edits.
+        let extracted = extract_run_handoff_from_artifacts(
+            &active_spec.agent,
+            active_spec.model.as_deref(),
+            stage,
+            attempt,
+            artifact_dir,
+            Some(progress_file),
+        );
+        let has_ws_edits = if matches!(stage, StageKind::Implement | StageKind::Integrate) {
+            let ws = collect_mid_stage_workspace_snapshot(wt_path, base_commit_sha).await;
+            !ws.new_commits.is_empty()
+                || !ws.git_status_short.trim().is_empty()
+                || ws.rebase_or_merge_in_progress
+        } else {
+            false
+        };
+        let handoff_saved = if extracted.meaningful_progress || has_ws_edits {
+            write_worktree_handoff_transcript(wt_path, run_id, &extracted.transcript_markdown)
+                .ok()
+        } else {
+            None
+        };
+
+        let active_cooldowns = self
+            .store
+            .list_active_agent_cooldowns(Utc::now())
+            .unwrap_or_default();
+        if let Some((next_idx, next_spec)) =
+            self.select_next_candidate(candidates, tried_candidate_keys, &active_cooldowns)
+        {
+            let overall = compute_overall_progress(
+                pipeline,
+                true,
+                completed_stages,
+                Some(stage),
+                stage_progress,
+            );
+            let next_model = next_spec
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            let handoff_note = handoff_saved
+                .as_deref()
+                .map(|p| format!("；已保存中途会话交接摘录（{p}）供新 Agent 续跑"))
+                .unwrap_or_default();
+            let title = format!(
+                "{} 触发限额，自动切换至备选 #{}: {}{}",
+                active_spec.agent.display_name(),
+                next_idx + 1,
+                next_spec.agent.display_name(),
+                next_model
+            );
+            let detail = format!(
+                "限额原因：{}（冷却至 {}）{}",
+                cooldown.reason,
+                format_local_reset_time(cooldown.resets_at),
+                handoff_note
+            );
+            if let Ok(cp) = self.store.add_checkpoint(
+                work_item_id,
+                Some(run_id),
+                CheckpointSource::Orchestrator,
+                CheckpointKind::Warning,
+                Some(overall),
+                &title,
+                Some(&detail),
+            ) {
+                self.emit_event(
+                    "checkpoint_created",
+                    Some(work_item_id),
+                    Some(run_id),
+                    serde_json::to_value(&cp).unwrap_or(json!({})),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn collect_mid_stage_rate_limit_handoff(
+        &self,
+        work_item_id: &str,
+        stage: StageKind,
+        wt_path: &Path,
+        base_commit_sha: Option<&str>,
+    ) -> OrchResult<String> {
+        let all_runs = self.store.list_stage_runs(work_item_id)?;
+        let stage_runs: Vec<_> = all_runs.into_iter().filter(|r| r.stage == stage).collect();
+        if stage_runs.is_empty() {
+            return Ok(String::new());
+        }
+
+        // Only consider rate-limited runs since the last completed attempt of this stage.
+        let start_idx = stage_runs
+            .iter()
+            .rposition(|r| {
+                matches!(
+                    r.status,
+                    StageRunStatus::Succeeded | StageRunStatus::PausedWithBlockers
+                )
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+
+        let mut prior_attempts: Vec<PriorAttemptHandoff> = Vec::new();
+        for run in &stage_runs[start_idx..] {
+            if !run.rate_limited {
+                continue;
+            }
+            let rel = format!(".flowbench/runs/{}/handoff_transcript.md", run.id);
+            let full = wt_path.join(&rel);
+            let extracted = extract_run_handoff_from_artifacts(
+                &run.agent_kind,
+                run.model.as_deref(),
+                stage,
+                run.attempt,
+                Path::new(&run.artifact_dir),
+                Some(&wt_path.join(".flowbench").join("runs").join(&run.id).join("progress.json")),
+            );
+            let has_transcript = if full.exists() {
+                true
+            } else if extracted.meaningful_progress {
+                write_worktree_handoff_transcript(wt_path, &run.id, &extracted.transcript_markdown)
+                    .is_ok()
+            } else {
+                false
+            };
+            if !has_transcript {
+                continue;
+            }
+            prior_attempts.push(PriorAttemptHandoff {
+                attempt: run.attempt,
+                agent_label: run.agent_kind.display_name(),
+                model: run.model.clone(),
+                last_progress: extracted.last_progress.max(run.stage_progress),
+                last_step: extracted.last_step.or_else(|| {
+                    let s = run.current_step.trim();
+                    (!s.is_empty() && s != "触发限额，已冷却").then(|| s.to_string())
+                }),
+                transcript_rel_path: rel,
+                recent_summary: extracted.recent_summary,
+                key_actions: extracted.key_actions,
+            });
+        }
+
+        if prior_attempts.is_empty() {
+            return Ok(String::new());
+        }
+
+        let workspace = if matches!(stage, StageKind::Implement | StageKind::Integrate) {
+            Some(collect_mid_stage_workspace_snapshot(wt_path, base_commit_sha).await)
+        } else {
+            None
+        };
+
+        Ok(render_rate_limit_handoff_section(
+            stage,
+            &prior_attempts,
+            workspace.as_ref(),
+        ))
+    }
+}
+
+pub(crate) fn format_local_reset_time(ts: DateTime<Utc>) -> String {
+    let local = ts.with_timezone(&Local);
+    let now_local = Local::now();
+    if local.date_naive() == now_local.date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m-%d %H:%M").to_string()
+    }
+}
+
+async fn git_stdout_trimmed(wt_path: &Path, args: &[&str]) -> String {
+    match tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(wt_path)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+async fn collect_mid_stage_workspace_snapshot(
+    wt_path: &Path,
+    base_commit_sha: Option<&str>,
+) -> MidStageWorkspaceSnapshot {
+    let new_commits = if let Some(base) = base_commit_sha.filter(|s| !s.trim().is_empty()) {
+        let range = format!("{base}..HEAD");
+        git_stdout_trimmed(wt_path, &["log", &range, "--oneline"])
+            .await
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let git_status_short = git_stdout_trimmed(wt_path, &["status", "--short"]).await;
+    let git_diff_stat = git_stdout_trimmed(wt_path, &["diff", "--stat"]).await;
+    let rebase_or_merge_in_progress =
+        is_rebase_in_progress(wt_path).await || is_merge_in_progress(wt_path).await;
+
+    MidStageWorkspaceSnapshot {
+        new_commits,
+        git_status_short,
+        git_diff_stat,
+        rebase_or_merge_in_progress,
     }
 }

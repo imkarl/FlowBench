@@ -1,5 +1,6 @@
 import type {
   AgentCatalogEntry,
+  AgentCooldown,
   AppNotification,
   BatchActionResult,
   BatchArchiveResult,
@@ -9,8 +10,14 @@ import type {
   CreateRepositoryPayload,
   DetectedSystemProxy,
   DoctorReport,
+  FeishuStatus,
   GeneralSettings,
   HealthResponse,
+  ImportDetail,
+  ImportSession,
+  ImportSheetConfig,
+  ImportStartMode,
+  ImportStep,
   NotificationKind,
   NotificationSettings,
   NotificationsListResponse,
@@ -22,8 +29,11 @@ import type {
   SearchIssuesResponse,
   ServerSettings,
   ServiceStatus,
+  SheetData,
+  SheetIdentity,
   StageAgentSpec,
   StageKind,
+  UpdateImportRowsPayload,
   UpdateRepositoryPayload,
   UploadedImage,
   WaitExternalPayload,
@@ -107,6 +117,16 @@ export const api = {
 
   agentsCatalog: (probe = false) =>
     request<{ agents: AgentCatalogEntry[] }>(`/agents/catalog?probe=${probe ? 'true' : 'false'}`),
+  listAgentCooldowns: () => request<{ cooldowns: AgentCooldown[] }>('/agents/cooldowns'),
+  clearAgentCooldown: (key: string) =>
+    request<{ cleared: boolean; key: string; cooldowns: AgentCooldown[] }>(
+      `/agents/cooldowns/${encodeURIComponent(key)}`,
+      { method: 'DELETE' },
+    ),
+  clearAllAgentCooldowns: () =>
+    request<{ cleared_count: number; cooldowns: AgentCooldown[] }>('/agents/cooldowns', {
+      method: 'DELETE',
+    }),
   previewCommand: (body: { spec: StageAgentSpec; worktree_path?: string; stage?: StageKind }) =>
     request<BuiltAgentCommand>('/agents/preview-command', {
       method: 'POST',
@@ -181,6 +201,57 @@ export const api = {
       },
       body: file,
     }),
+  feishuStatus: () => request<FeishuStatus>('/imports/feishu/status'),
+  listImports: () => request<{ imports: ImportSession[] }>('/imports'),
+  createImport: (body: { url: string; repo: string; identity: SheetIdentity }) =>
+    request<ImportDetail>('/imports', { method: 'POST', body: JSON.stringify(body) }),
+  getImport: (id: string) => request<ImportDetail>(`/imports/${encodeURIComponent(id)}`),
+  discardImport: (id: string) =>
+    request<{ deleted: boolean }>(`/imports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  previewSheet: (id: string, sheetId: string, headerRow: number, refresh = false) =>
+    request<{ data: SheetData; suggested: ImportSheetConfig }>(
+      `/imports/${encodeURIComponent(id)}/sheets/${encodeURIComponent(sheetId)}` +
+        `?header_row=${headerRow}&refresh=${refresh}`,
+    ),
+  updateImport: (
+    id: string,
+    body: {
+      configs?: ImportSheetConfig[];
+      step?: ImportStep;
+      start_mode?: ImportStartMode;
+      identity?: SheetIdentity;
+      enrich_spec?: StageAgentSpec;
+      enrich_fallback_specs?: StageAgentSpec[];
+    },
+  ) =>
+    request<ImportDetail>(`/imports/${encodeURIComponent(id)}/config`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  scanImport: (id: string) =>
+    request<ImportDetail & { document_changed: boolean }>(
+      `/imports/${encodeURIComponent(id)}/scan`,
+      { method: 'POST' },
+    ),
+  updateImportRows: (id: string, body: UpdateImportRowsPayload) =>
+    request<ImportDetail>(`/imports/${encodeURIComponent(id)}/rows`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  retryImportImages: (id: string) =>
+    request<ImportDetail>(`/imports/${encodeURIComponent(id)}/images/retry`, { method: 'POST' }),
+  startImportEnrich: (id: string, rowIds?: string[]) =>
+    request<ImportDetail>(`/imports/${encodeURIComponent(id)}/enrich`, {
+      method: 'POST',
+      body: JSON.stringify({ row_ids: rowIds }),
+    }),
+  cancelImportEnrich: (id: string) =>
+    request<ImportDetail>(`/imports/${encodeURIComponent(id)}/enrich/cancel`, { method: 'POST' }),
+  commitImport: (id: string) =>
+    request<ImportDetail & { created_ids: string[]; failed: number }>(
+      `/imports/${encodeURIComponent(id)}/commit`,
+      { method: 'POST' },
+    ),
   submitDecisions: (
     id: string,
     body: {

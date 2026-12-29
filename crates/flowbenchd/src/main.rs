@@ -98,6 +98,7 @@ fn main() -> Result<()> {
 
         let (state, rebind_rx) =
             AppState::new(orchestrator, store, paths.clone(), server_cfg.clone());
+        state.imports.recover().await;
 
         // Bind the initial HTTP socket BEFORE entering the tray run loop so port conflicts fail fast.
         let addr = server_cfg.socket_addr()?;
@@ -188,14 +189,16 @@ fn main() -> Result<()> {
     });
 
     let shutdown_orchestrator = state.orchestrator.clone();
+    let shutdown_imports = state.imports.clone();
     let server_result = if enable_tray {
         tray::spawn_badge_sync_task(state.clone(), rt.handle(), shutdown_rx);
         tray::run_tray_on_main_thread(state, rt.handle().clone(), shutdown_tx.clone());
         let _ = shutdown_tx.send(true);
         rt.block_on(async {
-            shutdown_orchestrator
-                .graceful_shutdown(Duration::from_secs(4))
-                .await;
+            tokio::join!(
+                shutdown_imports.shutdown(Duration::from_secs(4)),
+                shutdown_orchestrator.graceful_shutdown(Duration::from_secs(4)),
+            );
             match tokio::time::timeout(Duration::from_secs(3), server_handle).await {
                 Ok(join_res) => join_res.context("HTTP server task panicked")?,
                 Err(_) => {
@@ -207,9 +210,10 @@ fn main() -> Result<()> {
     } else {
         rt.block_on(async {
             let res = server_handle.await.context("HTTP server task panicked")?;
-            shutdown_orchestrator
-                .graceful_shutdown(Duration::from_secs(4))
-                .await;
+            tokio::join!(
+                shutdown_imports.shutdown(Duration::from_secs(4)),
+                shutdown_orchestrator.graceful_shutdown(Duration::from_secs(4)),
+            );
             res
         })
     };

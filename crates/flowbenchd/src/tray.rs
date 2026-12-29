@@ -45,6 +45,10 @@ pub fn build_tray_snapshot(state: &AppState) -> TraySnapshotData {
         .iter()
         .filter(|i| i.status == WorkItemStatus::WaitingExternal)
         .count();
+    let waiting_quota = items
+        .iter()
+        .filter(|i| i.status == WorkItemStatus::WaitingQuota)
+        .count();
 
     let status_line = if scheduler_paused {
         "FlowBench · 调度已冻结".to_string()
@@ -69,6 +73,9 @@ pub fn build_tray_snapshot(state: &AppState) -> TraySnapshotData {
     }
     if waiting_external > 0 {
         parts.push(format!("等待回复 {waiting_external}"));
+    }
+    if waiting_quota > 0 {
+        parts.push(format!("等待限额 {waiting_quota}"));
     }
     if parts.len() == 1 {
         if items.is_empty() {

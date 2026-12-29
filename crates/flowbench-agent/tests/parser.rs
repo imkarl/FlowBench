@@ -174,3 +174,136 @@ fn agy_nested_structured_output_is_accepted_when_matching_stage_and_rejected_whe
             .contains("Verify")
     );
 }
+
+#[test]
+fn custom_output_matcher_accepts_results_that_are_not_stage_handoffs() {
+    let line = r#"{"type":"result","result":"done","structured_output":{"title":"a","problem":"b","steps":"","expected":""}}"#;
+    let mut plain = StreamParser::new(AgentKind::Claude, None);
+    plain.feed_line(line);
+    assert!(plain.final_structured_output().is_none());
+
+    let mut custom = StreamParser::new(AgentKind::Claude, None)
+        .with_output_matcher(flowbench_core::looks_like_enrich_output);
+    custom.feed_line(line);
+    assert_eq!(custom.final_structured_output().unwrap()["title"], "a");
+
+    let text = "说明 {\"title\":\"x\"}\n```json\n{\"title\":\"t\",\"problem\":\"p\",\"steps\":\"\",\"expected\":\"\"}\n```";
+    let found = flowbench_agent::extract_json_object_matching(
+        text,
+        flowbench_core::looks_like_enrich_output,
+    );
+    assert_eq!(found.unwrap()["problem"], "p");
+}
+
+#[test]
+fn detects_claude_five_hour_limit_with_exact_reset_and_ignores_warnings() {
+    use chrono::TimeZone;
+    use flowbench_agent::{detect_rate_limit_from_failure, extract_run_handoff_from_artifacts};
+    use flowbench_core::CooldownScope;
+
+    // 1. `allowed_warning` at 92% utilization MUST NOT trigger rate limit!
+    let mut warn_parser = StreamParser::new(AgentKind::Claude, None);
+    warn_parser.feed_line(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1798567200,"rateLimitType":"seven_day","utilization":0.92}}"#,
+    );
+    assert!(warn_parser.diagnostics().rate_limit.is_none());
+
+    // 2. Real Claude `rejected` 5-hour limit event + synthetic API error result
+    let mut rl_parser = StreamParser::new(AgentKind::Claude, None);
+    rl_parser.feed_line(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798581600,"rateLimitType":"five_hour","overageStatus":"rejected"}}"#,
+    );
+    rl_parser.feed_line(
+        r#"{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","api_error_type":"rate_limit_error","result":"You've hit your 5-hour limit · resets 6am (Asia/Singapore)"}"#,
+    );
+    let diag = rl_parser.diagnostics();
+    let rl = detect_rate_limit_from_failure(&AgentKind::Claude, &diag, "", "")
+        .expect("Claude 5-hour rejection must be classified as rate limit");
+    assert_eq!(rl.scope, CooldownScope::Agent);
+    assert_eq!(
+        rl.resets_at,
+        Some(chrono::Utc.timestamp_opt(1798581600, 0).unwrap())
+    );
+    assert!(rl.reason.contains("5-hour limit"), "reason={}", rl.reason);
+
+    // 3. Agy RESOURCE_EXHAUSTED is model-scoped (allows switching to another Agy model)
+    let mut agy_parser = StreamParser::new(AgentKind::Agy, None);
+    agy_parser.feed_line(
+        r#"{"event":"result","result":{"status":"ERROR","error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"HTTP 429 RESOURCE_EXHAUSTED: model capacity exhausted; retry after 180s"}}}"#,
+    );
+    let agy_rl = detect_rate_limit_from_failure(&AgentKind::Agy, &agy_parser.diagnostics(), "", "")
+        .expect("Agy 429 RESOURCE_EXHAUSTED must be classified as rate limit");
+    assert_eq!(agy_rl.scope, CooldownScope::Model);
+    assert!(agy_rl.resets_at.is_some());
+
+    // 4. Permission denial and normal crashes MUST NOT trigger rate-limit failover
+    let mut perm_parser = StreamParser::new(AgentKind::Agy, None);
+    perm_parser.feed_line(
+        r#"{"event":"result","result":{"status":"ERROR","denied_actions":["write_file"],"response":"permission denied"}}"#,
+    );
+    assert!(
+        detect_rate_limit_from_failure(&AgentKind::Agy, &perm_parser.diagnostics(), "", "")
+            .is_none()
+    );
+
+    let mut crash_parser = StreamParser::new(AgentKind::Codex, None);
+    crash_parser.feed_line(r#"{"type":"turn.failed","error":{"message":"compilation failed in retry_429.rs"}}"#);
+    assert!(
+        detect_rate_limit_from_failure(&AgentKind::Codex, &crash_parser.diagnostics(), "", "")
+            .is_none()
+    );
+
+    // 5. Mid-stage handoff extraction separates real progress from turn-0 instant rejections
+    let tmp = tempfile::tempdir().unwrap();
+    let art_progress = tmp.path().join("with_progress");
+    std::fs::create_dir_all(&art_progress).unwrap();
+    std::fs::write(
+        art_progress.join("raw_stdout.ndjson"),
+        concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"[FLOWBENCH_PROGRESS] {\"percent\": 45, \"step\": \"修改核心逻辑\"}\n已定位根因位于 src/app.rs，开始补齐重试与单测。"},{"type":"tool_use","name":"Edit","input":{"file_path":"src/app.rs"}}]}}"#,
+            "\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798581600,"rateLimitType":"five_hour"}}"#,
+            "\n",
+            r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit · resets 6am (Asia/Singapore)"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let extracted = extract_run_handoff_from_artifacts(
+        &AgentKind::Claude,
+        Some("claude-opus-5-6"),
+        StageKind::Implement,
+        1,
+        &art_progress,
+        None,
+    );
+    assert!(extracted.meaningful_progress);
+    assert_eq!(extracted.last_progress, 45);
+    assert!(extracted.transcript_markdown.contains("Edit: src/app.rs"));
+    assert!(extracted.transcript_markdown.contains("src/app.rs"));
+    assert!(!extracted.transcript_markdown.contains("5-hour limit"));
+
+    let art_zero = tmp.path().join("zero_progress");
+    std::fs::create_dir_all(&art_zero).unwrap();
+    std::fs::write(
+        art_zero.join("raw_stdout.ndjson"),
+        concat!(
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            "\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798581600,"rateLimitType":"five_hour"}}"#,
+            "\n",
+            r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit · resets 6am (Asia/Singapore)"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let zero_extracted = extract_run_handoff_from_artifacts(
+        &AgentKind::Claude,
+        Some("claude-opus-5-6"),
+        StageKind::Analysis,
+        1,
+        &art_zero,
+        None,
+    );
+    assert!(!zero_extracted.meaningful_progress);
+}

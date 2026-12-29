@@ -241,6 +241,7 @@ esac
                 extra_args: vec![],
                 custom_command_template: None,
             },
+            fallback_specs: vec![],
             require_approval_gate: false,
             prompt_override: None,
         };
@@ -256,6 +257,112 @@ esac
             worktree_bootstrap: WorktreeBootstrapConfig::default(),
             integration_policy: IntegrationPolicy::default(),
             blocker_policy: BlockerPolicy::default(),
+            import_enrich: None,
+            import_enrich_fallbacks: vec![],
+        }
+    }
+}
+
+/// A stand-in for `lark-cli` that answers read commands from files.
+pub mod lark {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::scripts::write_executable_script;
+
+    pub const PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+
+    /// Fixture directory of the fake CLI. Responses can be replaced between calls.
+    pub struct FakeLark {
+        pub binary: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl FakeLark {
+        /// One sheet `s1` named `验收-v1`: a complete row (3) with a picture, a vague row (4), a
+        /// screenshot-only row (5), and a row for somebody else (6).
+        pub fn new(dir: &Path) -> Self {
+            let dir = dir.join("fake-lark");
+            fs::create_dir_all(&dir).unwrap();
+            let fake = Self {
+                binary: dir.join("lark-cli"),
+                dir: dir.clone(),
+            };
+            fs::write(dir.join("image.bin"), PNG).unwrap();
+            fake.set(
+                "status",
+                r#"{"identities":{"bot":{"available":true},"user":{"available":true,"userName":"测试用户"}}}"#,
+            );
+            fake.set(
+                "workbook",
+                r#"{"ok":true,"data":{"token":"DocTok1","title":"问题记录","revision":11,"sheets":[
+                    {"sheet_id":"s1","sheet_name":"验收-v1","resource_type":"sheet","row_count":6,"column_count":5},
+                    {"sheet_id":"b1","sheet_name":"多维表格","resource_type":"bitable","row_count":0,"column_count":0}]}}"#,
+            );
+            fake.set(
+                "cells",
+                r#"{"ok":true,"data":{"has_more":false,"revision":11,"ranges":[{"truncated":false,
+                    "col_indices":["A","B","C","D","E"],"row_indices":[1,2,3,4,5,6],"cells":[
+                    [{"value":"问题描述"},{"value":"复现步骤"},{"value":"截图或录屏"},{"value":"期望表现"},{"value":"指派给"}],
+                    [{},{},{},{},{}],
+                    [{"value":"断网后点击重试，列表一直为空"},{"value":"1. 断网\n2. 重试"},{"rich_text":[{"type":"embed-image","image_token":"imgA","image_width":10,"image_height":20,"text":""}]},{"value":"恢复列表"},{"value":"@甲\n@乙","rich_text":[{"type":"mention","text":"@甲"},{"type":"text","text":"\n"},{"type":"mention","text":"@乙"}]}],
+                    [{"value":"设置页"},{},{"value":"a.mp4","rich_text":[{"type":"attachment","attachment_token":"vid1","mime_type":"video/mp4","text":"a.mp4"}]},{},{"value":"@甲","rich_text":[{"type":"mention","text":"@甲"}]}],
+                    [{},{},{"rich_text":[{"type":"embed-image","image_token":"imgB","text":""}]},{},{"value":"@甲","rich_text":[{"type":"mention","text":"@甲"}]}],
+                    [{"value":"别人负责的另一个问题描述"},{"value":"步骤"},{},{"value":"期望"},{"value":"@丙","rich_text":[{"type":"mention","text":"@丙"}]}]
+                    ]}]}}"#,
+            );
+            fake.set("info", r#"{"ok":true,"data":{"merged_cells":[]}}"#);
+            fake.set("floats", r#"{"ok":true,"data":{"sheets":[]}}"#);
+            fake.set("download", r#"{"ok":true,"data":{}}"#);
+            let d = dir.display();
+            write_executable_script(
+                &fake.binary,
+                &format!(
+                    r#"#!/bin/sh
+echo "$*" >> "{d}/calls.log"
+reply() {{ if grep -q '"ok": *false' "$1"; then cat "$1" >&2; exit 1; fi; cat "$1"; }}
+case "$1 $2" in
+  "--version "*) echo "lark-cli version 1.0.98" ;;
+  "auth status") cat "{d}/status" ;;
+  "sheets +workbook-info") reply "{d}/workbook" ;;
+  "sheets +cells-get")
+    range=""; prev=""
+    for a in "$@"; do [ "$prev" = "--range" ] && range="$a"; prev="$a"; done
+    if [ -f "{d}/cells-$range" ]; then reply "{d}/cells-$range"; else reply "{d}/cells"; fi ;;
+  "sheets +sheet-info") reply "{d}/info" ;;
+  "sheets +float-image-list") reply "{d}/floats" ;;
+  "docs +media-download")
+    grep -q '"ok": *false' "{d}/download" || cp "{d}/image.bin" ./image.png
+    reply "{d}/download" ;;
+  *) echo "unexpected command: $*" >&2; exit 64 ;;
+esac
+"#
+                ),
+            );
+            fake
+        }
+
+        /// Replaces a response: `status`, `workbook`, `cells`, `cells-<range>`, `info`, `floats`,
+        /// or `download`.
+        pub fn set(&self, name: &str, json: &str) {
+            fs::write(self.dir.join(name), json).unwrap();
+        }
+
+        pub fn deny(&self, name: &str) {
+            self.set(
+                name,
+                r#"{"ok": false, "error":{"type":"authorization","subtype":"permission_denied","message":"denied"}}"#,
+            );
+        }
+
+        pub fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
         }
     }
 }

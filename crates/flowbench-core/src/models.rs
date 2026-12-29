@@ -524,6 +524,93 @@ pub fn redact_proxy_url(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownScope {
+    /// Account-wide cooldown affecting all models of the Agent (e.g. Claude 5-hour / 7-day plan limit).
+    Agent,
+    /// Model-specific cooldown affecting only the same `(agent, model)` pair.
+    Model,
+}
+
+impl CooldownScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CooldownScope::Agent => "agent",
+            CooldownScope::Model => "model",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "agent" => CooldownScope::Agent,
+            _ => CooldownScope::Model,
+        }
+    }
+}
+
+/// Fallback cooldown duration (15 minutes) when an Agent reports quota/rate-limit exhaustion
+/// without an explicit reset timestamp.
+pub const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: i64 = 900;
+
+pub fn normalized_model_name(model: Option<&str>) -> Option<String> {
+    model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn agent_cooldown_key(agent: &AgentKind, scope: CooldownScope, model: Option<&str>) -> String {
+    let agent_key = agent.as_db_str();
+    match scope {
+        CooldownScope::Agent => format!("{agent_key}:*"),
+        CooldownScope::Model => {
+            let model_key = normalized_model_name(model).unwrap_or_else(|| "__default__".to_string());
+            format!("{agent_key}:{model_key}")
+        }
+    }
+}
+
+pub fn spec_candidate_key(spec: &StageAgentSpec) -> String {
+    agent_cooldown_key(&spec.agent, CooldownScope::Model, spec.model.as_deref())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCooldown {
+    pub key: String,
+    pub agent_kind: AgentKind,
+    pub scope: CooldownScope,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub reason: String,
+    pub resets_at: DateTime<Utc>,
+    #[serde(default)]
+    pub reset_time_exact: bool,
+    #[serde(default)]
+    pub triggered_by_work_item_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl AgentCooldown {
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        self.resets_at > now
+    }
+
+    pub fn matches_spec(&self, spec: &StageAgentSpec) -> bool {
+        if self.agent_kind != spec.agent {
+            return false;
+        }
+        match self.scope {
+            CooldownScope::Agent => true,
+            CooldownScope::Model => {
+                normalized_model_name(self.model.as_deref())
+                    == normalized_model_name(spec.model.as_deref())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageAgentSpec {
     pub agent: AgentKind,
@@ -557,10 +644,32 @@ pub struct PipelineStageConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub spec: StageAgentSpec,
+    /// Ordered fallback Agents (priority #2, #3, ...) used ONLY when higher-priority Agents hit
+    /// rate limits or quota exhaustion.
+    #[serde(default)]
+    pub fallback_specs: Vec<StageAgentSpec>,
     #[serde(default)]
     pub require_approval_gate: bool,
     #[serde(default)]
     pub prompt_override: Option<String>,
+}
+
+impl PipelineStageConfig {
+    /// Returns the ordered Agent priority chain `[#1, #2, #3, ...]` for this stage.
+    /// Fallbacks inherit stage-level `permission_mode`, `session_strategy`, and `timeout_secs`
+    /// from the primary spec so stage safety boundaries stay uniform across failover hops.
+    pub fn candidate_specs(&self) -> Vec<StageAgentSpec> {
+        let mut out = Vec::with_capacity(1 + self.fallback_specs.len());
+        out.push(self.spec.clone());
+        for fb in &self.fallback_specs {
+            let mut merged = fb.clone();
+            merged.permission_mode = self.spec.permission_mode;
+            merged.session_strategy = self.spec.session_strategy;
+            merged.timeout_secs = self.spec.timeout_secs;
+            out.push(merged);
+        }
+        out
+    }
 }
 
 fn default_true() -> bool {
@@ -642,6 +751,7 @@ pub fn default_integrate_stage_config() -> PipelineStageConfig {
             extra_args: vec![],
             custom_command_template: None,
         },
+        fallback_specs: vec![],
         require_approval_gate: false,
         prompt_override: None,
     }
@@ -676,6 +786,13 @@ pub struct PipelineConfig {
     pub integration_policy: IntegrationPolicy,
     #[serde(default)]
     pub blocker_policy: BlockerPolicy,
+    /// Agent that completes vague rows of a spreadsheet import. Follows `analysis` when unset.
+    #[serde(default)]
+    pub import_enrich: Option<StageAgentSpec>,
+    /// Ordered fallback Agents for `import_enrich` when explicitly configured.
+    /// When `import_enrich` is `None`, follows `analysis.candidate_specs()` instead.
+    #[serde(default)]
+    pub import_enrich_fallbacks: Vec<StageAgentSpec>,
 }
 
 fn default_max_fix_loops() -> u32 {
@@ -699,6 +816,7 @@ impl Default for PipelineConfig {
                     extra_args: vec![],
                     custom_command_template: None,
                 },
+                fallback_specs: vec![],
                 require_approval_gate: false,
                 prompt_override: None,
             },
@@ -716,6 +834,7 @@ impl Default for PipelineConfig {
                     extra_args: vec![],
                     custom_command_template: None,
                 },
+                fallback_specs: vec![],
                 require_approval_gate: false,
                 prompt_override: None,
             },
@@ -733,6 +852,7 @@ impl Default for PipelineConfig {
                     extra_args: vec![],
                     custom_command_template: None,
                 },
+                fallback_specs: vec![],
                 require_approval_gate: false,
                 prompt_override: None,
             },
@@ -750,6 +870,7 @@ impl Default for PipelineConfig {
                     extra_args: vec![],
                     custom_command_template: None,
                 },
+                fallback_specs: vec![],
                 require_approval_gate: false,
                 prompt_override: None,
             },
@@ -760,11 +881,25 @@ impl Default for PipelineConfig {
             worktree_bootstrap: WorktreeBootstrapConfig::default(),
             integration_policy: IntegrationPolicy::default(),
             blocker_policy: BlockerPolicy::default(),
+            import_enrich: None,
+            import_enrich_fallbacks: vec![],
         }
     }
 }
 
 impl PipelineConfig {
+    pub fn import_enrich_candidates(&self) -> Vec<StageAgentSpec> {
+        match &self.import_enrich {
+            Some(primary) => {
+                let mut out = Vec::with_capacity(1 + self.import_enrich_fallbacks.len());
+                out.push(primary.clone());
+                out.extend(self.import_enrich_fallbacks.iter().cloned());
+                out
+            }
+            None => self.analysis.candidate_specs(),
+        }
+    }
+
     pub fn stage(&self, kind: StageKind) -> &PipelineStageConfig {
         match kind {
             StageKind::Analysis => &self.analysis,
@@ -972,6 +1107,7 @@ pub enum WorkItemStatus {
     PausedByUser,
     PausedForDecision,
     WaitingExternal,
+    WaitingQuota,
     AwaitingApproval,
     Delivered,
     Completed,
@@ -992,6 +1128,7 @@ impl WorkItemStatus {
             WorkItemStatus::PausedByUser => "paused_by_user",
             WorkItemStatus::PausedForDecision => "paused_for_decision",
             WorkItemStatus::WaitingExternal => "waiting_external",
+            WorkItemStatus::WaitingQuota => "waiting_quota",
             WorkItemStatus::AwaitingApproval => "awaiting_approval",
             WorkItemStatus::Delivered => "delivered",
             WorkItemStatus::Completed => "completed",
@@ -1012,6 +1149,7 @@ impl WorkItemStatus {
             "paused_by_user" => WorkItemStatus::PausedByUser,
             "paused_for_decision" => WorkItemStatus::PausedForDecision,
             "waiting_external" => WorkItemStatus::WaitingExternal,
+            "waiting_quota" => WorkItemStatus::WaitingQuota,
             "awaiting_approval" => WorkItemStatus::AwaitingApproval,
             "delivered" => WorkItemStatus::Delivered,
             "completed" => WorkItemStatus::Completed,
@@ -1027,6 +1165,10 @@ impl WorkItemStatus {
 
     pub fn is_waiting_external(&self) -> bool {
         matches!(self, WorkItemStatus::WaitingExternal)
+    }
+
+    pub fn is_waiting_quota(&self) -> bool {
+        matches!(self, WorkItemStatus::WaitingQuota)
     }
 
     pub fn is_running(&self) -> bool {
@@ -1045,6 +1187,7 @@ impl WorkItemStatus {
         matches!(
             self,
             WorkItemStatus::Queued
+                | WorkItemStatus::WaitingQuota
                 | WorkItemStatus::Preparing
                 | WorkItemStatus::Analyzing
                 | WorkItemStatus::Planning
@@ -1075,11 +1218,13 @@ impl WorkItemStatus {
         }
         if matches!(
             self,
-            WorkItemStatus::PausedByUser | WorkItemStatus::WaitingExternal
+            WorkItemStatus::PausedByUser
+                | WorkItemStatus::WaitingExternal
+                | WorkItemStatus::WaitingQuota
         ) {
             Ok(())
         } else {
-            Err("Work item is not paused_by_user or waiting_external.")
+            Err("Work item is not paused_by_user, waiting_external, or waiting_quota.")
         }
     }
 
@@ -1096,6 +1241,7 @@ impl WorkItemStatus {
                 | WorkItemStatus::PausedByUser
                 | WorkItemStatus::PausedForDecision
                 | WorkItemStatus::WaitingExternal
+                | WorkItemStatus::WaitingQuota
                 | WorkItemStatus::AwaitingApproval
         )
     }
@@ -1144,6 +1290,8 @@ pub struct WorkItem {
     pub waiting_external_note: Option<String>,
     #[serde(default)]
     pub waiting_external_baseline_updated_at: Option<String>,
+    #[serde(default)]
+    pub quota_wait_until: Option<DateTime<Utc>>,
     pub overall_progress: i32,
     pub status_summary: String,
     pub open_blocker_count: i32,
@@ -1268,6 +1416,8 @@ pub struct StageRun {
     pub handoff_json: Option<Value>,
     pub artifact_dir: String,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub rate_limited: bool,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }

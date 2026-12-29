@@ -11,6 +11,7 @@ import {
   Inbox,
   Plus,
   Search,
+  Table2,
   TriangleAlert,
   X,
   type LucideIcon,
@@ -21,6 +22,7 @@ import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { Menu } from '../components/Menu';
 import { useNewTask } from '../components/newTaskContext';
 import { Pagination } from '../components/Pagination';
+import { AgentCooldownBanner } from '../components/pipeline/AgentCooldownBanner';
 import { SearchInput } from '../components/SearchInput';
 import { TaskRow } from '../components/TaskRow';
 import { useToast } from '../components/ToastProvider';
@@ -338,6 +340,8 @@ export function DashboardPage() {
     <div className="min-w-0 space-y-4">
       <h1 className="sr-only">任务</h1>
 
+      <AgentCooldownBanner showPipelineLink />
+
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
         <Tabs<View>
           label="任务筛选"
@@ -364,6 +368,10 @@ export function DashboardPage() {
             value={search}
             onChange={(next) => setParam('q', next)}
           />
+          <Link to="/import" title="从飞书表格导入任务" className="fb-btn-ghost px-2">
+            <Table2 className="h-4 w-4" />
+            从表格导入
+          </Link>
           <Menu
             label="调度控制"
             triggerClassName="fb-btn-ghost px-2"

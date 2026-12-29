@@ -1001,3 +1001,100 @@ fn list_all_work_item_bodies_includes_active_and_archived_and_excludes_empty_or_
     let remaining = store.list_all_work_item_bodies().unwrap();
     assert_eq!(remaining, vec![archived.body]);
 }
+
+#[test]
+fn agent_cooldowns_and_waiting_quota_lifecycle_persist_cleanly() {
+    use chrono::Duration as ChronoDuration;
+    use flowbench_core::{CooldownScope, SessionStrategy, StageAgentSpec};
+
+    let store = Store::open_in_memory().unwrap();
+    let repo = sample_repo(&store);
+    let item = upsert_issue(&store, &repo.id, 777);
+
+    let now = Utc::now();
+    let future_exact = now + ChronoDuration::hours(2);
+    let future_model = now + ChronoDuration::minutes(15);
+
+    // Account-wide Claude cooldown matches any Claude model
+    let claude_cd = store
+        .upsert_agent_cooldown(
+            &AgentKind::Claude,
+            CooldownScope::Agent,
+            Some("claude-opus-5-6"),
+            "You've hit your 5-hour limit",
+            future_exact,
+            true,
+            Some(&item.id),
+        )
+        .unwrap();
+    assert_eq!(claude_cd.key, "claude:*");
+    assert!(claude_cd.model.is_none());
+
+    // Model-scoped Agy cooldown matches only gemini-4-neon, NOT gemini-4-carbon
+    let agy_cd = store
+        .upsert_agent_cooldown(
+            &AgentKind::Agy,
+            CooldownScope::Model,
+            Some("gemini-4-neon"),
+            "HTTP 429 RESOURCE_EXHAUSTED",
+            future_model,
+            false,
+            Some(&item.id),
+        )
+        .unwrap();
+    assert_eq!(agy_cd.key, "agy:gemini-4-neon");
+
+    let mk_spec = |agent: AgentKind, model: Option<&str>| StageAgentSpec {
+        agent,
+        binary_override: None,
+        model: model.map(str::to_string),
+        thinking_level: ThinkingLevel::High,
+        permission_mode: PermissionMode::ReadOnly,
+        session_strategy: SessionStrategy::Fresh,
+        timeout_secs: 600,
+        max_budget_usd: None,
+        extra_args: vec![],
+        custom_command_template: None,
+    };
+
+    assert!(claude_cd.matches_spec(&mk_spec(AgentKind::Claude, Some("claude-sonnet-5-6"))));
+    assert!(!claude_cd.matches_spec(&mk_spec(AgentKind::Codex, None)));
+    assert!(agy_cd.matches_spec(&mk_spec(AgentKind::Agy, Some("gemini-4-neon"))));
+    assert!(!agy_cd.matches_spec(&mk_spec(AgentKind::Agy, Some("gemini-4-carbon"))));
+
+    let active = store.list_active_agent_cooldowns(now).unwrap();
+    assert_eq!(active.len(), 2);
+
+    // WaitingQuota transitions preserve stage and wake cleanly
+    let waiting = store
+        .mark_work_item_waiting_quota(
+            &item.id,
+            Some("implement"),
+            55,
+            future_model,
+            "所有候选均已限额",
+        )
+        .unwrap();
+    assert_eq!(waiting.status, WorkItemStatus::WaitingQuota);
+    assert_eq!(waiting.current_stage.as_deref(), Some("implement"));
+    assert!(waiting.quota_wait_until.is_some());
+
+    let waiting_list = store.list_waiting_quota_work_items().unwrap();
+    assert_eq!(waiting_list.len(), 1);
+    assert_eq!(waiting_list[0].id, item.id);
+
+    let woken = store
+        .wake_waiting_quota_work_item(&item.id, "冷却已解除")
+        .unwrap()
+        .expect("should wake waiting_quota item");
+    assert_eq!(woken.status, WorkItemStatus::Queued);
+    assert_eq!(woken.current_stage.as_deref(), Some("implement"));
+    assert!(woken.quota_wait_until.is_none());
+
+    // Prune after reset expires both cooldowns
+    let pruned = store
+        .prune_expired_agent_cooldowns(future_exact + ChronoDuration::seconds(1))
+        .unwrap();
+    assert_eq!(pruned, 2);
+    assert!(store.list_active_agent_cooldowns(now).unwrap().is_empty());
+}

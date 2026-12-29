@@ -3,20 +3,25 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use flowbench_core::{
-    AgentKind, BatchActionResult, BlockerCategory, BlockerDecisionInput, BlockerOption,
-    BlockerSeverity, BlockerSpec, BlockerStatus, CheckpointKind, CheckpointSource,
-    CreateRepositoryRequest, DecisionBlocker, DeliveryPolicy, GeneralSettings, InitialSyncMode,
-    IntegrationStrategy, Notification, NotificationKind, NotificationSeverity, PermissionMode,
-    PipelineConfig, ProgressCheckpoint, PromptTemplates, Repository, ResumeTarget,
+    AgentCooldown, AgentKind, BatchActionResult, BlockerCategory, BlockerDecisionInput,
+    BlockerOption, BlockerSeverity, BlockerSpec, BlockerStatus, CheckpointKind, CheckpointSource,
+    CooldownScope, CreateRepositoryRequest, DecisionBlocker, DeliveryPolicy, GeneralSettings,
+    InitialSyncMode, IntegrationStrategy, Notification, NotificationKind, NotificationSeverity,
+    PermissionMode, PipelineConfig, ProgressCheckpoint, PromptTemplates, Repository, ResumeTarget,
     SOURCE_KIND_PROBLEM, StageKind, StageRun, StageRunStatus, ThinkingLevel,
     UpdateRepositoryRequest, WorkItem, WorkItemDetail, WorkItemIntegration, WorkItemStatus,
-    make_problem_work_item_id, make_work_item_id, new_id,
+    agent_cooldown_key, make_problem_work_item_id, make_work_item_id, new_id,
+    normalized_model_name,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
+
+mod imports;
+
+pub use imports::NewImportTask;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 
@@ -161,6 +166,8 @@ impl Store {
         ensure_repository_commit_conventions_column(&conn)?;
         ensure_work_item_waiting_external_columns(&conn)?;
         ensure_work_item_archived_column(&conn)?;
+        ensure_work_item_quota_columns(&conn)?;
+        ensure_stage_run_rate_limit_column(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -660,56 +667,10 @@ impl Store {
         initial_status: WorkItemStatus,
         summary: &str,
     ) -> StoreResult<WorkItem> {
-        let title = input.title.trim().to_string();
-        let body = input.body.trim().to_string();
-        if body.is_empty() {
-            return Err(StoreError::InvalidArgument(
-                "problem description cannot be empty".to_string(),
-            ));
-        }
-        if title.is_empty() {
-            return Err(StoreError::InvalidArgument(
-                "problem title cannot be empty".to_string(),
-            ));
-        }
-        let now = Utc::now().to_rfc3339();
-        let labels_json = serde_json::to_string(&input.labels)?;
-
-        let conn = self.lock();
-        let next_number: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(external_number), 0) + 1
-             FROM work_items
-             WHERE repo_id = ?1 AND source_kind = ?2",
-            params![input.repo_id, SOURCE_KIND_PROBLEM],
-            |r| r.get(0),
-        )?;
-        let work_item_id = make_problem_work_item_id(&input.repo_id, next_number);
-
-        conn.execute(
-            "INSERT INTO work_items (
-                id, source_kind, repo_id, external_number, title, body, author,
-                assignees_json, labels_json, html_url, source_state, source_updated_at,
-                status, current_stage, paused_from_stage, paused_at, cancelled_at,
-                overall_progress, status_summary, open_blocker_count,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, '', 'open', ?9, ?10, NULL, NULL, NULL, NULL, 0, ?11, 0, ?12, ?13)",
-            params![
-                work_item_id,
-                SOURCE_KIND_PROBLEM,
-                input.repo_id,
-                next_number,
-                title,
-                body,
-                input.author,
-                labels_json,
-                now,
-                initial_status.as_str(),
-                summary,
-                now,
-                now,
-            ],
-        )?;
-        drop(conn);
+        let work_item_id = {
+            let conn = self.lock();
+            insert_problem_work_item(&conn, &input, "", initial_status, summary)?
+        };
         self.get_work_item(&work_item_id)
     }
 
@@ -728,7 +689,7 @@ impl Store {
                 "WHERE archived_at IS NULL",
                 "CASE WHEN status = 'paused_for_decision' THEN 0
                      WHEN status IN ('preparing','analyzing','planning','implementing','verifying','integrating') THEN 1
-                     WHEN status = 'queued' THEN 2
+                     WHEN status IN ('queued','waiting_quota') THEN 2
                      WHEN status = 'awaiting_approval' THEN 3
                      WHEN status = 'waiting_external' THEN 4
                      WHEN status = 'paused_by_user' THEN 5
@@ -743,7 +704,7 @@ impl Store {
                 "",
                 "CASE WHEN status = 'paused_for_decision' THEN 0
                      WHEN status IN ('preparing','analyzing','planning','implementing','verifying','integrating') THEN 1
-                     WHEN status = 'queued' THEN 2
+                     WHEN status IN ('queued','waiting_quota') THEN 2
                      WHEN status = 'awaiting_approval' THEN 3
                      WHEN status = 'waiting_external' THEN 4
                      WHEN status = 'paused_by_user' THEN 5
@@ -999,6 +960,7 @@ impl Store {
                     status = ?2,
                     current_stage = ?3,
                     archived_at = NULL,
+                    quota_wait_until = NULL,
                     overall_progress = ?4,
                     status_summary = ?5,
                     updated_at = ?6
@@ -1021,6 +983,7 @@ impl Store {
                     waiting_external_since = NULL,
                     waiting_external_note = NULL,
                     waiting_external_baseline_updated_at = NULL,
+                    quota_wait_until = CASE WHEN ?2 = 'waiting_quota' THEN quota_wait_until ELSE NULL END,
                     overall_progress = ?4,
                     status_summary = ?5,
                     updated_at = ?6
@@ -1309,6 +1272,7 @@ impl Store {
                 status = 'paused_by_user',
                 paused_from_stage = ?2,
                 paused_at = ?3,
+                quota_wait_until = NULL,
                 status_summary = '已手动暂停，可随时从中断阶段恢复',
                 updated_at = ?3
              WHERE id = ?1",
@@ -1318,8 +1282,9 @@ impl Store {
         self.get_work_item(id)
     }
 
-    /// Marks a single `paused_by_user` or `waiting_external` work item back to `queued` to
-    /// continue from `paused_from_stage`. Explicitly rejects `paused_for_decision` with `StoreError::Conflict`.
+    /// Marks a single `paused_by_user`, `waiting_external`, or `waiting_quota` work item back to
+    /// `queued` to continue from `paused_from_stage`. Explicitly rejects `paused_for_decision`
+    /// with `StoreError::Conflict`.
     pub fn mark_work_item_resumed_by_user(&self, id: &str) -> StoreResult<WorkItem> {
         let item = self.get_work_item(id)?;
         item.status
@@ -1333,6 +1298,8 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let summary = if item.status == WorkItemStatus::WaitingExternal {
             "已手动恢复等待外部回复的任务，重新排队执行"
+        } else if item.status == WorkItemStatus::WaitingQuota {
+            "已手动唤醒等待限额的任务，重新排队执行"
         } else {
             "已恢复排队，将从中断阶段继续执行"
         };
@@ -1346,6 +1313,7 @@ impl Store {
                 waiting_external_since = NULL,
                 waiting_external_note = NULL,
                 waiting_external_baseline_updated_at = NULL,
+                quota_wait_until = NULL,
                 status_summary = ?3,
                 updated_at = ?4
              WHERE id = ?1",
@@ -1353,6 +1321,97 @@ impl Store {
         )?;
         drop(conn);
         self.get_work_item(id)
+    }
+
+    /// Suspends a work item in `waiting_quota` when all configured Agent candidates for the
+    /// current stage are in rate-limit cooldown. The background scheduler automatically wakes it
+    /// once `wait_until` arrives or a candidate cooldown is cleared.
+    pub fn mark_work_item_waiting_quota(
+        &self,
+        id: &str,
+        stage: Option<&str>,
+        overall_progress: i32,
+        wait_until: DateTime<Utc>,
+        summary: &str,
+    ) -> StoreResult<WorkItem> {
+        let item = self.get_work_item(id)?;
+        let resume_stage = stage
+            .map(str::to_string)
+            .or(item.current_stage.clone())
+            .or(item.paused_from_stage.clone());
+        let now = Utc::now().to_rfc3339();
+        let wait_until_str = wait_until.to_rfc3339();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE work_items SET
+                status = 'waiting_quota',
+                current_stage = ?2,
+                paused_from_stage = ?2,
+                paused_at = NULL,
+                waiting_external_since = NULL,
+                waiting_external_note = NULL,
+                waiting_external_baseline_updated_at = NULL,
+                quota_wait_until = ?3,
+                overall_progress = ?4,
+                status_summary = ?5,
+                updated_at = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                resume_stage,
+                wait_until_str,
+                overall_progress.clamp(0, 100),
+                summary,
+                now
+            ],
+        )?;
+        drop(conn);
+        self.get_work_item(id)
+    }
+
+    pub fn list_waiting_quota_work_items(&self) -> StoreResult<Vec<WorkItem>> {
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT {WORK_ITEM_SELECT_COLUMNS}
+             FROM work_items
+             WHERE status = 'waiting_quota' AND archived_at IS NULL
+             ORDER BY COALESCE(quota_wait_until, updated_at) ASC, created_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_work_item_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Transitions a `waiting_quota` work item back to `queued` preserving `current_stage` /
+    /// `paused_from_stage`. Returns `Ok(None)` if the item is no longer in `waiting_quota`
+    /// (for example if the user concurrently paused or cancelled it).
+    pub fn wake_waiting_quota_work_item(
+        &self,
+        id: &str,
+        summary: &str,
+    ) -> StoreResult<Option<WorkItem>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE work_items SET
+                status = 'queued',
+                current_stage = COALESCE(paused_from_stage, current_stage),
+                quota_wait_until = NULL,
+                status_summary = ?2,
+                updated_at = ?3
+             WHERE id = ?1 AND status = 'waiting_quota'",
+            params![id, summary, now],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            Ok(None)
+        } else {
+            self.get_work_item(id).map(Some)
+        }
     }
 
     /// Suspends a work item in `waiting_external` state, dismissing any currently open blockers
@@ -1394,6 +1453,7 @@ impl Store {
                 waiting_external_since = ?3,
                 waiting_external_note = ?4,
                 waiting_external_baseline_updated_at = ?5,
+                quota_wait_until = NULL,
                 open_blocker_count = 0,
                 status_summary = ?6,
                 updated_at = ?3
@@ -1454,6 +1514,7 @@ impl Store {
                 waiting_external_since = NULL,
                 waiting_external_note = NULL,
                 waiting_external_baseline_updated_at = NULL,
+                quota_wait_until = NULL,
                 status_summary = '已取消（历史记录、日志、Worktree 与终端恢复命令已完整保留）',
                 updated_at = ?2
              WHERE id = ?1",
@@ -1484,6 +1545,7 @@ impl Store {
                 waiting_external_since = NULL,
                 waiting_external_note = NULL,
                 waiting_external_baseline_updated_at = NULL,
+                quota_wait_until = NULL,
                 status_summary = ?3,
                 updated_at = ?4
              WHERE id = ?1",
@@ -1775,8 +1837,8 @@ impl Store {
                 permission_mode, status, stage_progress, current_step, session_id,
                 resume_command, cli_command_redacted, pid, exit_code, input_tokens,
                 output_tokens, cost_usd, handoff_json, artifact_dir, error_message,
-                started_at, finished_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', 0, '启动中', NULL, NULL, ?9, NULL, NULL, 0, 0, 0.0, NULL, ?10, NULL, ?11, NULL)",
+                rate_limited, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', 0, '启动中', NULL, NULL, ?9, NULL, NULL, 0, 0, 0.0, NULL, ?10, NULL, 0, ?11, NULL)",
             params![
                 req.id,
                 req.work_item_id,
@@ -1802,7 +1864,7 @@ impl Store {
                     permission_mode, status, stage_progress, current_step, session_id,
                     resume_command, cli_command_redacted, pid, exit_code, input_tokens,
                     output_tokens, cost_usd, handoff_json, artifact_dir, error_message,
-                    started_at, finished_at
+                    rate_limited, started_at, finished_at
              FROM stage_runs WHERE id = ?1",
             params![run_id],
             map_stage_run_row,
@@ -1818,7 +1880,7 @@ impl Store {
                     permission_mode, status, stage_progress, current_step, session_id,
                     resume_command, cli_command_redacted, pid, exit_code, input_tokens,
                     output_tokens, cost_usd, handoff_json, artifact_dir, error_message,
-                    started_at, finished_at
+                    rate_limited, started_at, finished_at
              FROM stage_runs WHERE work_item_id = ?1 ORDER BY started_at ASC",
         )?;
         let rows = stmt.query_map(params![work_item_id], map_stage_run_row)?;
@@ -1955,6 +2017,121 @@ impl Store {
         )?;
         drop(conn);
         self.get_stage_run(run_id)
+    }
+
+    pub fn mark_stage_run_rate_limited(&self, run_id: &str) -> StoreResult<StageRun> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE stage_runs SET rate_limited = 1 WHERE id = ?1",
+            params![run_id],
+        )?;
+        drop(conn);
+        self.get_stage_run(run_id)
+    }
+
+    // --- Agent Rate-Limit Cooldowns ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_agent_cooldown(
+        &self,
+        agent_kind: &AgentKind,
+        scope: CooldownScope,
+        model: Option<&str>,
+        reason: &str,
+        resets_at: DateTime<Utc>,
+        reset_time_exact: bool,
+        triggered_by_work_item_id: Option<&str>,
+    ) -> StoreResult<AgentCooldown> {
+        let normalized_model = match scope {
+            CooldownScope::Agent => None,
+            CooldownScope::Model => normalized_model_name(model),
+        };
+        let key = agent_cooldown_key(agent_kind, scope, normalized_model.as_deref());
+        let now = Utc::now().to_rfc3339();
+        let resets_str = resets_at.to_rfc3339();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO agent_cooldowns (
+                cooldown_key, agent_kind, scope, model, reason, resets_at,
+                reset_time_exact, triggered_by_work_item_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(cooldown_key) DO UPDATE SET
+                reason = excluded.reason,
+                resets_at = CASE
+                    WHEN excluded.reset_time_exact = 1 THEN excluded.resets_at
+                    WHEN excluded.resets_at > agent_cooldowns.resets_at THEN excluded.resets_at
+                    ELSE agent_cooldowns.resets_at
+                END,
+                reset_time_exact = CASE
+                    WHEN excluded.reset_time_exact = 1 THEN 1
+                    ELSE agent_cooldowns.reset_time_exact
+                END,
+                triggered_by_work_item_id = COALESCE(excluded.triggered_by_work_item_id, agent_cooldowns.triggered_by_work_item_id),
+                updated_at = excluded.updated_at",
+            params![
+                key,
+                agent_kind.as_db_str(),
+                scope.as_str(),
+                normalized_model,
+                reason,
+                resets_str,
+                if reset_time_exact { 1 } else { 0 },
+                triggered_by_work_item_id,
+                now,
+            ],
+        )?;
+        let out = conn.query_row(
+            "SELECT cooldown_key, agent_kind, scope, model, reason, resets_at,
+                    reset_time_exact, triggered_by_work_item_id, created_at, updated_at
+             FROM agent_cooldowns WHERE cooldown_key = ?1",
+            params![key],
+            map_agent_cooldown_row,
+        )?;
+        Ok(out)
+    }
+
+    pub fn prune_expired_agent_cooldowns(&self, now: DateTime<Utc>) -> StoreResult<usize> {
+        let now_str = now.to_rfc3339();
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM agent_cooldowns WHERE resets_at <= ?1",
+            params![now_str],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn list_active_agent_cooldowns(&self, now: DateTime<Utc>) -> StoreResult<Vec<AgentCooldown>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT cooldown_key, agent_kind, scope, model, reason, resets_at,
+                    reset_time_exact, triggered_by_work_item_id, created_at, updated_at
+             FROM agent_cooldowns
+             ORDER BY resets_at ASC, cooldown_key ASC",
+        )?;
+        let rows = stmt.query_map([], map_agent_cooldown_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if item.is_active_at(now) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_agent_cooldown(&self, key: &str) -> StoreResult<bool> {
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM agent_cooldowns WHERE cooldown_key = ?1",
+            params![key],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_all_agent_cooldowns(&self) -> StoreResult<usize> {
+        let conn = self.lock();
+        let deleted = conn.execute("DELETE FROM agent_cooldowns", [])?;
+        Ok(deleted)
     }
 
     // --- Decision Blockers ---
@@ -2437,10 +2614,97 @@ fn ensure_work_item_archived_column(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+fn ensure_work_item_quota_columns(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(work_items)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == "quota_wait_until") {
+        conn.execute("ALTER TABLE work_items ADD COLUMN quota_wait_until TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn ensure_stage_run_rate_limit_column(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(stage_runs)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == "rate_limited") {
+        conn.execute(
+            "ALTER TABLE stage_runs ADD COLUMN rate_limited INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Inserts a `problem` work item under the repository's next free number and returns its id.
+/// `source_url` links back to where the problem was reported, if anywhere.
+fn insert_problem_work_item(
+    conn: &Connection,
+    input: &CreateProblemInput,
+    source_url: &str,
+    initial_status: WorkItemStatus,
+    summary: &str,
+) -> StoreResult<String> {
+    let title = input.title.trim().to_string();
+    let body = input.body.trim().to_string();
+    if body.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "problem description cannot be empty".to_string(),
+        ));
+    }
+    if title.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "problem title cannot be empty".to_string(),
+        ));
+    }
+    let now = Utc::now().to_rfc3339();
+    let paused_at = (initial_status == WorkItemStatus::PausedByUser).then(|| now.clone());
+    let labels_json = serde_json::to_string(&input.labels)?;
+    let next_number: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(external_number), 0) + 1
+         FROM work_items
+         WHERE repo_id = ?1 AND source_kind = ?2",
+        params![input.repo_id, SOURCE_KIND_PROBLEM],
+        |r| r.get(0),
+    )?;
+    let work_item_id = make_problem_work_item_id(&input.repo_id, next_number);
+    conn.execute(
+        "INSERT INTO work_items (
+            id, source_kind, repo_id, external_number, title, body, author,
+            assignees_json, labels_json, html_url, source_state, source_updated_at,
+            status, current_stage, paused_from_stage, paused_at, cancelled_at,
+            overall_progress, status_summary, open_blocker_count,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, ?9, 'open', ?10, ?11, NULL, NULL, ?12, NULL, 0, ?13, 0, ?10, ?10)",
+        params![
+            work_item_id,
+            SOURCE_KIND_PROBLEM,
+            input.repo_id,
+            next_number,
+            title,
+            body,
+            input.author,
+            labels_json,
+            source_url,
+            now,
+            initial_status.as_str(),
+            paused_at,
+            summary,
+        ],
+    )?;
+    Ok(work_item_id)
+}
+
 const WORK_ITEM_SELECT_COLUMNS: &str = "id, source_kind, repo_id, external_number, title, body, author,
     assignees_json, labels_json, html_url, source_state, source_updated_at,
     status, current_stage, paused_from_stage, paused_at, cancelled_at, archived_at,
     waiting_external_since, waiting_external_note, waiting_external_baseline_updated_at,
+    quota_wait_until,
     overall_progress, status_summary, open_blocker_count,
     worktree_path, branch_name, base_commit_sha, head_commit_sha,
     fix_loop_count, pr_url, pr_number, latest_agent, latest_session_id,
@@ -2513,24 +2777,25 @@ fn map_work_item_row(r: &Row<'_>) -> rusqlite::Result<WorkItem> {
         waiting_external_since: parse_opt_dt(r.get(18)?),
         waiting_external_note: r.get(19)?,
         waiting_external_baseline_updated_at: r.get(20)?,
-        overall_progress: r.get(21)?,
-        status_summary: r.get(22)?,
-        open_blocker_count: r.get(23)?,
-        worktree_path: r.get(24)?,
-        branch_name: r.get(25)?,
-        base_commit_sha: r.get(26)?,
-        head_commit_sha: r.get(27)?,
-        fix_loop_count: r.get(28)?,
-        pr_url: r.get(29)?,
-        pr_number: r.get(30)?,
-        latest_agent: r.get(31)?,
-        latest_session_id: r.get(32)?,
-        latest_resume_command: r.get(33)?,
-        total_input_tokens: r.get(34)?,
-        total_output_tokens: r.get(35)?,
-        total_cost_usd: r.get(36)?,
-        created_at: parse_dt(&r.get::<_, String>(37)?),
-        updated_at: parse_dt(&r.get::<_, String>(38)?),
+        quota_wait_until: parse_opt_dt(r.get(21)?),
+        overall_progress: r.get(22)?,
+        status_summary: r.get(23)?,
+        open_blocker_count: r.get(24)?,
+        worktree_path: r.get(25)?,
+        branch_name: r.get(26)?,
+        base_commit_sha: r.get(27)?,
+        head_commit_sha: r.get(28)?,
+        fix_loop_count: r.get(29)?,
+        pr_url: r.get(30)?,
+        pr_number: r.get(31)?,
+        latest_agent: r.get(32)?,
+        latest_session_id: r.get(33)?,
+        latest_resume_command: r.get(34)?,
+        total_input_tokens: r.get(35)?,
+        total_output_tokens: r.get(36)?,
+        total_cost_usd: r.get(37)?,
+        created_at: parse_dt(&r.get::<_, String>(38)?),
+        updated_at: parse_dt(&r.get::<_, String>(39)?),
     })
 }
 
@@ -2562,8 +2827,24 @@ fn map_stage_run_row(r: &Row<'_>) -> rusqlite::Result<StageRun> {
             .and_then(|s| serde_json::from_str(s).ok()),
         artifact_dir: r.get(20)?,
         error_message: r.get(21)?,
-        started_at: parse_dt(&r.get::<_, String>(22)?),
-        finished_at: parse_opt_dt(r.get(23)?),
+        rate_limited: r.get::<_, Option<i64>>(22)?.unwrap_or(0) != 0,
+        started_at: parse_dt(&r.get::<_, String>(23)?),
+        finished_at: parse_opt_dt(r.get(24)?),
+    })
+}
+
+fn map_agent_cooldown_row(r: &Row<'_>) -> rusqlite::Result<AgentCooldown> {
+    Ok(AgentCooldown {
+        key: r.get(0)?,
+        agent_kind: AgentKind::from_db_str(&r.get::<_, String>(1)?),
+        scope: CooldownScope::from_db_str(&r.get::<_, String>(2)?),
+        model: r.get(3)?,
+        reason: r.get(4)?,
+        resets_at: parse_dt(&r.get::<_, String>(5)?),
+        reset_time_exact: r.get::<_, i64>(6)? != 0,
+        triggered_by_work_item_id: r.get(7)?,
+        created_at: parse_dt(&r.get::<_, String>(8)?),
+        updated_at: parse_dt(&r.get::<_, String>(9)?),
     })
 }
 

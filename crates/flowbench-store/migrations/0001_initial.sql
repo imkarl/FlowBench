@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     waiting_external_since TEXT,
     waiting_external_note TEXT,
     waiting_external_baseline_updated_at TEXT,
+    quota_wait_until TEXT,
     overall_progress INTEGER NOT NULL DEFAULT 0,
     status_summary TEXT NOT NULL DEFAULT '',
     open_blocker_count INTEGER NOT NULL DEFAULT 0,
@@ -89,6 +90,7 @@ CREATE TABLE IF NOT EXISTS stage_runs (
     handoff_json TEXT,
     artifact_dir TEXT NOT NULL,
     error_message TEXT,
+    rate_limited INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT
 );
@@ -172,3 +174,59 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_work_item ON progress_checkpoints(wor
 CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(read_at, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notifications_work_item ON notifications(work_item_id, created_at DESC);
+
+-- Spreadsheet imports. Sessions and rows are documents owned by the import wizard; the records
+-- outlive them so a later import can recognise rows that were imported before.
+CREATE TABLE IF NOT EXISTS import_sessions (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    session_json TEXT NOT NULL,
+    finished_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_rows (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES import_sessions(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    row_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    doc_token TEXT NOT NULL,
+    sheet_id TEXT NOT NULL,
+    row_number INTEGER NOT NULL,
+    prefix TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    -- Problem numbers are reused after a delete, so a dangling id would point at another task.
+    work_item_id TEXT REFERENCES work_items(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_profiles (
+    header_signature TEXT PRIMARY KEY,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_import_rows_session ON import_rows(session_id, position);
+CREATE INDEX IF NOT EXISTS idx_import_records_doc ON import_records(repo_id, doc_token);
+CREATE INDEX IF NOT EXISTS idx_import_records_work_item ON import_records(work_item_id);
+
+CREATE TABLE IF NOT EXISTS agent_cooldowns (
+    cooldown_key TEXT PRIMARY KEY,
+    agent_kind TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    model TEXT,
+    reason TEXT NOT NULL,
+    resets_at TEXT NOT NULL,
+    reset_time_exact INTEGER NOT NULL DEFAULT 0,
+    triggered_by_work_item_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_cooldowns_resets_at ON agent_cooldowns(resets_at ASC);

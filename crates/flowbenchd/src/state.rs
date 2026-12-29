@@ -3,12 +3,14 @@ use std::sync::{Arc, RwLock};
 
 use flowbench_core::{FlowBenchPaths, ServerConfig};
 use flowbench_orchestrator::Orchestrator;
+use flowbench_orchestrator::imports::ImportService;
 use flowbench_store::Store;
 use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct AppState {
     pub orchestrator: Orchestrator,
+    pub imports: ImportService,
     pub store: Store,
     pub paths: FlowBenchPaths,
     pub server_config: Arc<RwLock<ServerConfig>>,
@@ -25,6 +27,7 @@ impl AppState {
     ) -> (Self, watch::Receiver<ServerConfig>) {
         let (rebind_tx, rebind_rx) = watch::channel(initial_server.clone());
         let state = Self {
+            imports: ImportService::new(orchestrator.clone()),
             orchestrator,
             store,
             paths,

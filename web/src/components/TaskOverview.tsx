@@ -98,14 +98,14 @@ export function SourceCard({ item }: { item: WorkItem }) {
       meta={
         <span className="flex flex-wrap items-center gap-x-3">
           {facts.length > 0 && <span>{facts.join(' · ')}</span>}
-          {!isProblem && item.html_url && (
+          {item.html_url && (
             <a
               href={item.html_url}
               target="_blank"
               rel="noreferrer"
               className="fb-link inline-flex items-center gap-1"
             >
-              在 GitHub 打开
+              {isProblem ? '打开来源表格' : '在 GitHub 打开'}
               <ExternalLink className="h-3 w-3" />
             </a>
           )}

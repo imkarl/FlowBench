@@ -1042,6 +1042,7 @@ fn test_agy_pipeline(script: &Path) -> PipelineConfig {
             extra_args: vec![],
             custom_command_template: None,
         },
+        fallback_specs: vec![],
         require_approval_gate: false,
         prompt_override: None,
     };
@@ -1069,6 +1070,8 @@ fn test_agy_pipeline(script: &Path) -> PipelineConfig {
         worktree_bootstrap: flowbench_core::WorktreeBootstrapConfig::default(),
         integration_policy: flowbench_core::IntegrationPolicy::default(),
         blocker_policy: flowbench_core::BlockerPolicy::default(),
+        import_enrich: None,
+        import_enrich_fallbacks: vec![],
     }
 }
 
@@ -3161,4 +3164,408 @@ fn next_daily_run_at_computes_5am_schedule_accurately() {
         next_daily_run_at(year_end, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE),
         tz.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap()
     );
+}
+
+#[tokio::test]
+async fn implement_mid_stage_three_agent_rate_limit_failover_preserves_session_handoff_and_worktree_edits()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let fb_home = dir.path().join("fb-home");
+    let paths = FlowBenchPaths::resolve(Some(&fb_home));
+    paths.ensure_dirs().unwrap();
+
+    let call_log = dir.path().join("agent_calls.log");
+    let prompt_log_2 = dir.path().join("prompt_agent2.txt");
+    let prompt_log_3 = dir.path().join("prompt_agent3.txt");
+    let future_reset = (Utc::now() + chrono::Duration::hours(2)).timestamp();
+
+    // Agent #1 (Claude): does partial Implement work (writes file + emits progress/tool_use),
+    // then hits Claude 5-hour rate limit!
+    let agent1_script = dir.path().join("agent1_claude_rl.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent1_script,
+        &format!(
+            r#"#!/bin/sh
+cat > /dev/null
+echo "agent1:$FLOWBENCH_STAGE" >> "{call_log}"
+if [ "$FLOWBENCH_STAGE" = "implement" ]; then
+  echo "partial-from-claude" > partial_from_claude.txt
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-s1"}}'
+  printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"[FLOWBENCH_PROGRESS] {{\"percent\": 40, \"step\": \"写入核心文件\"}}\n已完成 partial_from_claude.txt 的首阶段代码实现，下一步需要补充 Codex 部分的校验与提交。"}},{{"type":"tool_use","name":"Write","input":{{"file_path":"partial_from_claude.txt"}}}}]}}}}'
+  printf '%s\n' '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{future_reset},"rateLimitType":"five_hour"}}}}'
+  printf '%s\n' '{{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","api_error_type":"rate_limit_error","result":"You'\''ve hit your 5-hour limit · resets 6am (Asia/Singapore)"}}'
+  exit 1
+fi
+printf '%s\n' '{{"type":"result","session_id":"claude-ok","structured_output":{{"decision":"proceed","category":"bug","priority":"p1","confidence":0.95,"summary":"ok","root_cause":"rc","affected_files":["app.txt"],"reproduction_steps":[],"risks_and_edge_cases":[],"recommended_approach":"fix","blockers":[]}}}}'
+"#,
+            call_log = call_log.display(),
+            future_reset = future_reset
+        ),
+    );
+
+    // Agent #2 (Codex): verifies Claude's partial edit & handoff prompt exist, writes a second
+    // file, emits progress, then hits Codex usage limit!
+    let agent2_script = dir.path().join("agent2_codex_rl.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent2_script,
+        &format!(
+            r#"#!/bin/sh
+PROMPT=$(cat)
+printf '%s' "$PROMPT" > "{prompt_log_2}"
+echo "agent2:$FLOWBENCH_STAGE" >> "{call_log}"
+if [ ! -f partial_from_claude.txt ]; then
+  echo "missing partial_from_claude.txt" >&2
+  exit 2
+fi
+echo "partial-from-codex" > partial_from_codex.txt
+printf '%s\n' '{{"type":"thread.started","thread_id":"codex-t2"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"[FLOWBENCH_PROGRESS] {{\"percent\": 75, \"step\": \"接力补充第二部分\"}}\n已核对 partial_from_claude.txt 并新增 partial_from_codex.txt，准备运行测试。"}}}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"file_change","changes":[{{"kind":"add","path":"partial_from_codex.txt"}}]}}}}'
+printf '%s\n' '{{"type":"turn.failed","error":{{"code":429,"message":"HTTP 429 usage_limit_reached: try again in 30 minutes"}}}}'
+exit 1
+"#,
+            prompt_log_2 = prompt_log_2.display(),
+            call_log = call_log.display()
+        ),
+    );
+
+    // Agent #3 (Agy): receives prompt via `--print <prompt>`, verifies BOTH earlier partial files
+    // exist in the worktree, finishes cleanly and returns valid Implement JSON!
+    let agent3_script = dir.path().join("agent3_agy_ok.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent3_script,
+        &format!(
+            r#"#!/bin/sh
+PROMPT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--print" ]; then
+    shift
+    PROMPT="$1"
+  fi
+  shift
+done
+printf '%s' "$PROMPT" > "{prompt_log_3}"
+echo "agent3:$FLOWBENCH_STAGE" >> "{call_log}"
+if [ ! -f partial_from_claude.txt ] || [ ! -f partial_from_codex.txt ]; then
+  echo "missing prior worktree edits" >&2
+  exit 2
+fi
+echo "finished-by-agy" > finished_by_agy.txt
+git add partial_from_claude.txt partial_from_codex.txt finished_by_agy.txt
+git commit -q -m "feat: complete 3-agent handoff"
+printf '%s\n' '{{"event":"result","result":{{"conversation_id":"agy-c3","status":"SUCCESS","response":"done","structured_output":{{"status":"completed","summary":"completed after 3-agent relay","changed_files":["partial_from_claude.txt","partial_from_codex.txt","finished_by_agy.txt"],"commits":["feat: complete 3-agent handoff"],"tests_run":[],"blockers":[]}}}}}}'
+"#,
+            prompt_log_3 = prompt_log_3.display(),
+            call_log = call_log.display()
+        ),
+    );
+
+    let store = Store::open(&paths.db_file).unwrap();
+    let mut pipeline = test_pipeline_with_fake_agent(&agent1_script);
+    pipeline.analysis.enabled = false;
+    pipeline.plan.enabled = false;
+    pipeline.verify.enabled = false;
+    pipeline.implement.spec = StageAgentSpec {
+        agent: AgentKind::Claude,
+        binary_override: Some(agent1_script.clone()),
+        model: Some("claude-opus-5-6".to_string()),
+        thinking_level: ThinkingLevel::High,
+        permission_mode: PermissionMode::WorkspaceWrite,
+        session_strategy: SessionStrategy::Fresh,
+        timeout_secs: 60,
+        max_budget_usd: None,
+        extra_args: vec![],
+        custom_command_template: None,
+    };
+    pipeline.implement.fallback_specs = vec![
+        StageAgentSpec {
+            agent: AgentKind::Codex,
+            binary_override: Some(agent2_script.clone()),
+            model: Some("gpt-5.4".to_string()),
+            thinking_level: ThinkingLevel::High,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            session_strategy: SessionStrategy::Fresh,
+            timeout_secs: 60,
+            max_budget_usd: None,
+            extra_args: vec![],
+            custom_command_template: None,
+        },
+        StageAgentSpec {
+            agent: AgentKind::Agy,
+            binary_override: Some(agent3_script.clone()),
+            model: Some("gemini-4-neon".to_string()),
+            thinking_level: ThinkingLevel::High,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            session_strategy: SessionStrategy::Fresh,
+            timeout_secs: 60,
+            max_budget_usd: None,
+            extra_args: vec![],
+            custom_command_template: None,
+        },
+    ];
+    store.set_pipeline_config(&pipeline).unwrap();
+
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "acme".into(),
+            name: "relay".into(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().into(),
+            default_branch: "main".into(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 60,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.into(),
+            initial_sync_mode: InitialSyncMode::ImportAll,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let orch = Orchestrator::new(store.clone(), paths.clone(), GitHubClient::new("http://127.0.0.1:9"));
+    let item = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Three-agent relay test".into()),
+            description: "Verify 3-agent failover with mid-stage handoff".into(),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    orch.dispatch_pending().await;
+    let done = wait_for_status(&store, &item.id, WorkItemStatus::AwaitingApproval, 15).await;
+    assert_eq!(done.status, WorkItemStatus::AwaitingApproval);
+
+    // All 3 agents ran in order
+    let calls = fs::read_to_string(&call_log).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        vec!["agent1:implement", "agent2:implement", "agent3:implement"]
+    );
+
+    // Agent #2 prompt included Agent #1's handoff transcript and partial file in git status
+    let p2 = fs::read_to_string(&prompt_log_2).unwrap();
+    assert!(p2.contains("FlowBench 跨 Agent 限额接力上下文"), "{p2}");
+    assert!(p2.contains("handoff_transcript.md"), "{p2}");
+    assert!(p2.contains("partial_from_claude.txt"), "{p2}");
+
+    // Agent #3 prompt included BOTH Agent #1 and Agent #2's handoff transcripts + worktree files
+    let p3 = fs::read_to_string(&prompt_log_3).unwrap();
+    assert!(p3.contains("partial_from_claude.txt"), "{p3}");
+    assert!(p3.contains("partial_from_codex.txt"), "{p3}");
+    assert!(p3.matches("handoff_transcript.md").count() >= 2, "{p3}");
+
+    // Stage runs reflect 2 rate-limited failures followed by 1 success
+    let runs = store.list_stage_runs(&item.id).unwrap();
+    assert_eq!(runs.len(), 3);
+    assert!(runs[0].rate_limited);
+    assert_eq!(runs[0].agent_kind, AgentKind::Claude);
+    assert!(runs[1].rate_limited);
+    assert_eq!(runs[1].agent_kind, AgentKind::Codex);
+    assert!(!runs[2].rate_limited);
+    assert_eq!(runs[2].agent_kind, AgentKind::Agy);
+    assert_eq!(runs[2].status, StageRunStatus::Succeeded);
+
+    // Both Agent #1 and Agent #2 are recorded in active cooldowns
+    let cooldowns = store.list_active_agent_cooldowns(Utc::now()).unwrap();
+    assert_eq!(cooldowns.len(), 2);
+}
+
+#[tokio::test]
+async fn non_rate_limit_failure_never_triggers_agent_failover() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let fb_home = dir.path().join("fb-home");
+    let paths = FlowBenchPaths::resolve(Some(&fb_home));
+    paths.ensure_dirs().unwrap();
+
+    let call_log = dir.path().join("calls.log");
+    let agent1_crash = dir.path().join("agent1_crash.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent1_crash,
+        &format!(
+            r#"#!/bin/sh
+cat > /dev/null
+echo "agent1" >> "{call_log}"
+echo "unexpected syntax error in project" >&2
+exit 1
+"#,
+            call_log = call_log.display()
+        ),
+    );
+    let agent2_unused = dir.path().join("agent2_unused.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent2_unused,
+        &format!(
+            r#"#!/bin/sh
+echo "agent2" >> "{call_log}"
+exit 0
+"#,
+            call_log = call_log.display()
+        ),
+    );
+
+    let store = Store::open(&paths.db_file).unwrap();
+    let mut pipeline = test_pipeline_with_fake_agent(&agent1_crash);
+    pipeline.plan.enabled = false;
+    pipeline.implement.enabled = false;
+    pipeline.verify.enabled = false;
+    pipeline.analysis.fallback_specs = vec![StageAgentSpec {
+        agent: AgentKind::Claude,
+        binary_override: Some(agent2_unused),
+        model: Some("claude-sonnet-5-6".into()),
+        thinking_level: ThinkingLevel::High,
+        permission_mode: PermissionMode::ReadOnly,
+        session_strategy: SessionStrategy::Fresh,
+        timeout_secs: 60,
+        max_budget_usd: None,
+        extra_args: vec![],
+        custom_command_template: None,
+    }];
+    store.set_pipeline_config(&pipeline).unwrap();
+
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "acme".into(),
+            name: "no-failover".into(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().into(),
+            default_branch: "main".into(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 60,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.into(),
+            initial_sync_mode: InitialSyncMode::ImportAll,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let orch = Orchestrator::new(store.clone(), paths.clone(), GitHubClient::new("http://127.0.0.1:9"));
+    let item = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Non-rate-limit crash".into()),
+            description: "Should pause for decision without switching agent".into(),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    orch.dispatch_pending().await;
+    let paused = wait_for_status(&store, &item.id, WorkItemStatus::PausedForDecision, 10).await;
+    assert_eq!(paused.status, WorkItemStatus::PausedForDecision);
+
+    let calls = fs::read_to_string(&call_log).unwrap();
+    assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["agent1"]);
+    assert!(store.list_active_agent_cooldowns(Utc::now()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn all_candidates_rate_limited_enters_waiting_quota_and_auto_wakes_when_cooldown_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let fb_home = dir.path().join("fb-home");
+    let paths = FlowBenchPaths::resolve(Some(&fb_home));
+    paths.ensure_dirs().unwrap();
+
+    let marker = dir.path().join("agent1_succeeded_after_wait");
+    // Fails with a 2-second rate limit on first invocation, succeeds on second!
+    let agent1_script = dir.path().join("agent1_short_rl.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent1_script,
+        &format!(
+            r#"#!/bin/sh
+cat > /dev/null
+if [ ! -f "{marker}" ]; then
+  touch "{marker}"
+  RESET_TS=$(( $(date +%s) + 2 ))
+  printf '%s\n' "{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"rejected\",\"resetsAt\":$RESET_TS,\"rateLimitType\":\"five_hour\"}}}}"
+  printf '%s\n' '{{"type":"result","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","result":"You'\''ve hit your 5-hour limit"}}'
+  exit 1
+fi
+printf '%s\n' '{{"type":"result","session_id":"claude-recovered","structured_output":{{"decision":"proceed","category":"bug","priority":"p1","confidence":0.95,"summary":"recovered after wait","root_cause":"rc","affected_files":["app.txt"],"reproduction_steps":[],"risks_and_edge_cases":[],"recommended_approach":"fix","blockers":[]}}}}'
+"#,
+            marker = marker.display()
+        ),
+    );
+
+    let agent2_script = dir.path().join("agent2_also_rl.sh");
+    flowbench_testkit::scripts::write_executable_script(
+        &agent2_script,
+        r#"#!/bin/sh
+cat > /dev/null
+printf '%s\n' '{"type":"turn.failed","error":{"code":429,"message":"HTTP 429 rate_limit_exceeded: retry after 600s"}}'
+exit 1
+"#,
+    );
+
+    let store = Store::open(&paths.db_file).unwrap();
+    let mut pipeline = test_pipeline_with_fake_agent(&agent1_script);
+    pipeline.plan.enabled = false;
+    pipeline.implement.enabled = false;
+    pipeline.verify.enabled = false;
+    pipeline.analysis.spec.agent = AgentKind::Claude;
+    pipeline.analysis.spec.model = Some("claude-opus-5-6".into());
+    pipeline.analysis.fallback_specs = vec![StageAgentSpec {
+        agent: AgentKind::Codex,
+        binary_override: Some(agent2_script),
+        model: Some("gpt-5.4".into()),
+        thinking_level: ThinkingLevel::High,
+        permission_mode: PermissionMode::ReadOnly,
+        session_strategy: SessionStrategy::Fresh,
+        timeout_secs: 60,
+        max_budget_usd: None,
+        extra_args: vec![],
+        custom_command_template: None,
+    }];
+    store.set_pipeline_config(&pipeline).unwrap();
+
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "acme".into(),
+            name: "auto-wake".into(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().into(),
+            default_branch: "main".into(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 60,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.into(),
+            initial_sync_mode: InitialSyncMode::ImportAll,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let orch = Orchestrator::new(store.clone(), paths.clone(), GitHubClient::new("http://127.0.0.1:9"));
+    let item = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Waiting quota auto wakeup".into()),
+            description: "Should enter waiting_quota then auto-wake when reset arrives".into(),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    orch.dispatch_pending().await;
+    let waiting = wait_for_status(&store, &item.id, WorkItemStatus::WaitingQuota, 10).await;
+    assert_eq!(waiting.status, WorkItemStatus::WaitingQuota);
+    assert!(waiting.quota_wait_until.is_some());
+
+    // Wait for the 2-second cooldown to expire, then run dispatcher tick -> automatically wakes & finishes!
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    orch.dispatch_pending().await;
+    let done = wait_for_status(&store, &item.id, WorkItemStatus::AwaitingApproval, 10).await;
+    assert_eq!(done.status, WorkItemStatus::AwaitingApproval);
+    assert!(done.quota_wait_until.is_none());
 }

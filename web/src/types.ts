@@ -19,6 +19,7 @@ export type WorkItemStatus =
   | 'paused_by_user'
   | 'paused_for_decision'
   | 'waiting_external'
+  | 'waiting_quota'
   | 'awaiting_approval'
   | 'delivered'
   | 'completed'
@@ -125,6 +126,21 @@ export interface EffectiveProxySummary {
   no_proxy?: string | null;
 }
 
+export type CooldownScope = 'agent' | 'model';
+
+export interface AgentCooldown {
+  key: string;
+  agent_kind: AgentKind;
+  scope: CooldownScope;
+  model?: string | null;
+  reason: string;
+  resets_at: string;
+  reset_time_exact: boolean;
+  triggered_by_work_item_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface StageAgentSpec {
   agent: AgentKind;
   binary_override?: string | null;
@@ -141,6 +157,7 @@ export interface StageAgentSpec {
 export interface PipelineStageConfig {
   enabled: boolean;
   spec: StageAgentSpec;
+  fallback_specs?: StageAgentSpec[];
   require_approval_gate: boolean;
   prompt_override?: string | null;
 }
@@ -171,6 +188,9 @@ export interface PipelineConfig {
   worktree_bootstrap?: WorktreeBootstrapConfig;
   integration_policy?: IntegrationPolicy;
   blocker_policy?: BlockerPolicy;
+  /** Completes vague rows of a spreadsheet import; follows `analysis` when unset. */
+  import_enrich?: StageAgentSpec | null;
+  import_enrich_fallbacks?: StageAgentSpec[];
 }
 
 export interface DeliveryPolicy {
@@ -269,6 +289,7 @@ export interface WorkItem {
   waiting_external_since?: string | null;
   waiting_external_note?: string | null;
   waiting_external_baseline_updated_at?: string | null;
+  quota_wait_until?: string | null;
   overall_progress: number;
   status_summary: string;
   open_blocker_count: number;
@@ -289,6 +310,11 @@ export interface WorkItem {
   total_cost_usd: number;
   created_at: string;
   updated_at: string;
+}
+
+/** Problems imported from an online spreadsheet link back to the sheet they came from. */
+export function isSheetWorkItem(item: Pick<WorkItem, 'source_kind' | 'html_url'>): boolean {
+  return isProblemWorkItem(item) && Boolean(item.html_url);
 }
 
 export function isProblemWorkItem(item: Pick<WorkItem, 'source_kind'>): boolean {
@@ -330,6 +356,7 @@ export interface StageRun {
   handoff_json?: Record<string, unknown> | null;
   artifact_dir: string;
   error_message?: string | null;
+  rate_limited?: boolean;
   started_at: string;
   finished_at?: string | null;
 }
@@ -424,9 +451,11 @@ export interface HealthResponse {
     running: number;
     paused_for_decision: number;
     waiting_external?: number;
+    waiting_quota?: number;
     paused_by_user: number;
     awaiting_approval: number;
     unread_notifications?: number;
+    active_cooldowns?: number;
   };
   timestamp: string;
 }
@@ -614,6 +643,7 @@ export interface DoctorReport {
     scopes: string[];
     detail?: string | null;
   };
+  feishu?: FeishuStatus | null;
   agents: AgentCatalogEntry[];
   system_proxy?: DetectedSystemProxy | null;
   agent_proxy?: ProxyConfig | null;
@@ -653,4 +683,169 @@ export interface UploadedImage {
   url: string;
   mime_type: string;
   size_bytes: number;
+}
+
+// --- Spreadsheet import ---
+
+export type SheetIdentity = 'user' | 'bot';
+
+export interface FeishuStatus {
+  installed: boolean;
+  resolved_path?: string | null;
+  version?: string | null;
+  user: { available: boolean; name?: string | null };
+  bot: { available: boolean; name?: string | null };
+  login_command: string;
+}
+
+export interface SheetCell {
+  text: string;
+  mentions?: string[];
+  images?: Array<{ token: string }>;
+  attachments?: Array<{ token: string; name: string }>;
+}
+
+export interface SheetRow {
+  /** Row number as shown in the spreadsheet. */
+  row: number;
+  cells: SheetCell[];
+}
+
+export interface SheetData {
+  sheet_id: string;
+  sheet_name: string;
+  revision: number;
+  column_count: number;
+  rows: SheetRow[];
+}
+
+export interface SheetSummary {
+  sheet_id: string;
+  sheet_name: string;
+  row_count: number;
+  column_count: number;
+  hidden: boolean;
+}
+
+export type ImportFieldRole = 'problem' | 'steps' | 'media' | 'expected' | 'other';
+
+export interface ImportField {
+  column: number;
+  role: ImportFieldRole;
+  heading?: string | null;
+}
+
+export interface ImportSheetConfig {
+  sheet_id: string;
+  header_row: number;
+  title_column: number | null;
+  fields: ImportField[];
+  /** Selected values per column; an empty string stands for empty cells. */
+  filters: Array<{ column: number; values: string[] }>;
+}
+
+export type ImportStep = 'columns' | 'rows' | 'duplicates' | 'incomplete' | 'review' | 'commit';
+export type ImportStartMode = 'queue' | 'paused';
+export type IncompleteReason = 'title_missing' | 'title_too_short' | 'steps_and_expected_missing';
+export type DuplicateAction = 'pending' | 'import' | 'skip';
+export type IncompleteAction = 'pending' | 'enrich' | 'import' | 'skip';
+export type EnrichStatus =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'waiting_quota'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+export type EnrichReview = 'pending' | 'accepted' | 'keep_original' | 'skip';
+
+export interface ImportRowFields {
+  title: string;
+  problem: string;
+  steps: string;
+  expected: string;
+}
+
+export interface ImportRow {
+  id: string;
+  sheet_id: string;
+  sheet_name: string;
+  row_number: number;
+  content: {
+    title: string;
+    sections: Array<{ role: ImportFieldRole; heading: string; text: string }>;
+  };
+  selected: boolean;
+  images: Array<{
+    token: string;
+    status: 'pending' | 'ready' | 'failed';
+    filename: string;
+    url: string;
+    error?: string | null;
+  }>;
+  duplicate: {
+    kind: 'same_prefix' | 'similar' | 'imported_then_deleted';
+    tasks: Array<{ id: string; title: string; status: WorkItemStatus; archived: boolean }>;
+    title_differs: boolean;
+  } | null;
+  duplicate_action: DuplicateAction;
+  incomplete: IncompleteReason[];
+  incomplete_action: IncompleteAction;
+  enrichment: {
+    status: EnrichStatus;
+    output:
+      | (ImportRowFields & {
+          inferred: string[];
+          cannot_determine: string[];
+          confidence: string;
+        })
+      | null;
+    error: string | null;
+    waiting_until?: string | null;
+    review: EnrichReview;
+    reviewed: ImportRowFields | null;
+    input_tokens: number;
+    output_tokens: number;
+    cost_usd: number;
+  };
+  work_item_id: string | null;
+  imported: boolean;
+  error: string | null;
+  prefix: string;
+  skipped: boolean;
+  blocking_reason: string | null;
+  task_title: string;
+  task_body: string;
+}
+
+export interface ImportSession {
+  id: string;
+  repo_id: string;
+  doc_url: string;
+  doc_title: string;
+  identity: SheetIdentity;
+  sheets: SheetSummary[];
+  configs: ImportSheetConfig[];
+  step: ImportStep;
+  start_mode: ImportStartMode;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface ImportDetail {
+  session: ImportSession;
+  rows: ImportRow[];
+  enriching: boolean;
+  enrich_spec: StageAgentSpec;
+  enrich_fallback_specs?: StageAgentSpec[];
+}
+
+export interface UpdateImportRowsPayload {
+  row_ids: string[];
+  selected?: boolean;
+  duplicate_action?: DuplicateAction;
+  incomplete_action?: IncompleteAction;
+  review?: EnrichReview;
+  fields?: ImportRowFields;
 }

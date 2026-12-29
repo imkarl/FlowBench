@@ -38,4 +38,17 @@ flowbench resume <work_item_id|--all>  # 恢复单个或全部手动暂停任务
 flowbench cancel <work_item_id|--all>  # 取消任务（保留全部记录与恢复命令）
 ```
 
+## 从飞书表格导入任务
+
+在任务页点击「从表格导入」，粘贴飞书表格或知识库表格的链接，按步骤选择工作表和列、筛选、处理重复与信息不全的问题，确认后批量创建任务。标题带有 `【工作表名-L行号】` 前缀，任务列表中的「飞书表格」标识可直接打开来源工作表。
+
+读取依赖飞书官方命令行工具 `lark-cli`，全程只读，不会修改文档：
+
+```bash
+npm install -g @larksuite/cli
+lark-cli auth login --scope "sheets:spreadsheet.meta:read sheets:spreadsheet:read wiki:node:retrieve wiki:node:read docs:document.media:download"
+```
+
+下载截图还要求账号有该文档的导出权限；没有权限时可以不带图片导入。
+
 详细架构请参阅 [docs/architecture.md](docs/architecture.md)。

@@ -5,6 +5,7 @@ members = [
     "crates/flowbench-store",
     "crates/flowbench-agent",
     "crates/flowbench-github",
+    "crates/flowbench-feishu",
     "crates/flowbench-git",
     "crates/flowbench-orchestrator",
     "crates/flowbench-service",
@@ -53,6 +54,7 @@ uuid = { version = "1.23", features = ["v4", "serde"] }
 flowbench-core = { path = "crates/flowbench-core" }
 flowbench-store = { path = "crates/flowbench-store" }
 flowbench-agent = { path = "crates/flowbench-agent" }
+flowbench-feishu = { path = "crates/flowbench-feishu" }
 flowbench-github = { path = "crates/flowbench-github" }
 flowbench-git = { path = "crates/flowbench-git" }
 flowbench-orchestrator = { path = "crates/flowbench-orchestrator" }

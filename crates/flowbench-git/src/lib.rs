@@ -2593,6 +2593,37 @@ pub async fn cleanup_worktree_and_branch(
     Ok(report)
 }
 
+/// Checks out the tip of the default branch without creating a branch, for runs that only read
+/// code. Remove it with [`remove_worktree`].
+pub async fn create_detached_worktree(
+    local_repo_path: &Path,
+    default_branch: &str,
+    worktree_path: &Path,
+) -> Result<()> {
+    if let Some(parent) = worktree_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = repo_lock(local_repo_path);
+    let _guard = lock.lock().await;
+    let mut base = "HEAD".to_string();
+    for candidate in [
+        format!("refs/heads/{default_branch}"),
+        format!("refs/remotes/origin/{default_branch}"),
+    ] {
+        if git_succeeds(local_repo_path, &["rev-parse", "--verify", &candidate]).await {
+            base = candidate;
+            break;
+        }
+    }
+    let path = worktree_path.to_string_lossy().to_string();
+    run_git(
+        local_repo_path,
+        &["worktree", "add", "--detach", &path, &base],
+    )
+    .await?;
+    ensure_flowbench_git_exclude(worktree_path).await
+}
+
 pub async fn remove_worktree(local_repo_path: &Path, worktree_path: &Path) -> Result<()> {
     if !is_path_targeting_main_repo(local_repo_path, worktree_path) {
         let _ = remove_path_blocking(worktree_path.to_path_buf()).await;

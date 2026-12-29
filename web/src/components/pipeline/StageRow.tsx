@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { ChevronDown, X } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { api } from '../../api';
 import type {
   AgentCatalogEntry,
@@ -10,13 +10,14 @@ import type {
   SessionStrategy,
   StageAgentSpec,
   StageKind,
-  ThinkingLevel,
 } from '../../types';
-import { agentId, allowedEfforts, clampThinking } from '../../utils/pipeline';
+import { agentId } from '../../utils/pipeline';
 import { STAGES } from '../../utils/workItem';
 import { ListInput } from '../ListInput';
 import { useToast } from '../ToastProvider';
 import { Field, Switch } from '../ui';
+import { AgentFallbackList } from './AgentFallbackList';
+import { AgentModelFields } from './AgentModelFields';
 
 const STAGE_HINT: Record<StageKind, string> = {
   analysis: '定位根因，找出需求歧义',
@@ -25,16 +26,6 @@ const STAGE_HINT: Record<StageKind, string> = {
   verify: '审查改动并运行测试',
   integrate: '合入后解决冲突并复验',
 };
-
-const AGENT_OPTIONS = [
-  { id: 'claude', label: 'Claude Code' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'agy', label: 'Antigravity' },
-  { id: 'opencode', label: 'OpenCode' },
-  { id: 'custom', label: '自定义 CLI' },
-];
-
-const MANUAL_MODEL = '__manual__';
 
 interface StageRowProps {
   stage: StageKind;
@@ -47,26 +38,29 @@ interface StageRowProps {
 export function StageRow({ stage, config, agents, onChange }: StageRowProps) {
   const { pushToast } = useToast();
   const [expanded, setExpanded] = useState(false);
-  const [typingModel, setTypingModel] = useState(false);
 
   const { spec } = config;
+  const fallbacks = config.fallback_specs ?? [];
   const label = STAGES.find((s) => s.key === stage)!.label;
   const agent = agentId(spec.agent);
   const catalog = agents.find((a) => a.id === agent);
-  const models =
-    catalog?.model_entries && catalog.model_entries.length > 0
-      ? catalog.model_entries
-      : (catalog?.models ?? []).map((id) => ({ id, display_name: null, supported_efforts: [] }));
-  const model = spec.model ?? '';
-  const modelEntry = models.find((m) => m.id === (model || catalog?.default_model));
-  const manualModel = typingModel || (model !== '' && !models.some((m) => m.id === model));
-  const efforts = allowedEfforts(agent, modelEntry);
   // A custom agent cannot run without its command, which lives in the expanded part.
   const open = expanded || agent === 'custom';
   const active = config.enabled || stage === 'integrate';
 
   const patchSpec = (partial: Partial<StageAgentSpec>) =>
-    onChange((prev) => ({ ...prev, spec: { ...prev.spec, ...partial } }));
+    onChange((prev) => ({
+      ...prev,
+      spec: { ...prev.spec, ...partial },
+      fallback_specs: (prev.fallback_specs ?? []).map((fb) => ({
+        ...fb,
+        ...(partial.permission_mode !== undefined && { permission_mode: partial.permission_mode }),
+        ...(partial.session_strategy !== undefined && {
+          session_strategy: partial.session_strategy,
+        }),
+        ...(partial.timeout_secs !== undefined && { timeout_secs: partial.timeout_secs }),
+      })),
+    }));
 
   const previewMut = useMutation({
     mutationFn: (current: StageAgentSpec) => api.previewCommand({ spec: current, stage }),
@@ -74,31 +68,6 @@ export function StageRow({ stage, config, agents, onChange }: StageRowProps) {
   });
   // Edits replace the spec object, which makes an earlier preview stale.
   const preview = previewMut.variables === spec ? previewMut.data : undefined;
-
-  const pickAgent = (next: string) => {
-    const nextCatalog = agents.find((a) => a.id === next);
-    const nextModel = nextCatalog?.default_model ?? null;
-    const nextEntry = nextCatalog?.model_entries?.find((m) => m.id === nextModel);
-    setTypingModel(false);
-    patchSpec({
-      agent:
-        next === 'custom' ? { custom: 'my-agent' } : (next as Exclude<typeof spec.agent, object>),
-      model: nextModel,
-      thinking_level:
-        next === 'opencode' ? 'default' : clampThinking(spec.thinking_level, next, nextEntry),
-    });
-  };
-  const pickModel = (next: string) => {
-    if (next === MANUAL_MODEL) {
-      setTypingModel(true);
-      return;
-    }
-    const entry = models.find((m) => m.id === (next || catalog?.default_model));
-    patchSpec({
-      model: next || null,
-      thinking_level: clampThinking(spec.thinking_level, agent, entry),
-    });
-  };
 
   return (
     <li aria-label={label} className="px-4 py-3">
@@ -108,76 +77,23 @@ export function StageRow({ stage, config, agents, onChange }: StageRowProps) {
         }`}
       >
         <div className="col-span-2 min-w-0 lg:col-span-1">
-          <h3 className="text-sm font-medium text-fg">{label}</h3>
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-medium text-fg">{label}</h3>
+            {fallbacks.length > 0 && (
+              <span className="fb-chip font-mono text-[11px]" title="主选优先级 #1">
+                #1
+              </span>
+            )}
+          </div>
           <p className="truncate text-xs text-faint">{STAGE_HINT[stage]}</p>
         </div>
-        <select
-          aria-label={`${label} Agent`}
-          value={agent}
-          onChange={(e) => pickAgent(e.target.value)}
-          className="fb-select"
-        >
-          {AGENT_OPTIONS.map((o) => (
-            <option key={o.id} value={o.id}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-        {manualModel ? (
-          <div className="relative">
-            <input
-              aria-label={`${label} 模型 ID`}
-              autoFocus={typingModel}
-              value={model}
-              onChange={(e) => patchSpec({ model: e.target.value.trim() || null })}
-              placeholder="输入模型 ID"
-              className="fb-input h-8 pr-8"
-            />
-            <button
-              type="button"
-              aria-label="改为从列表选择模型"
-              title="从列表选择"
-              onClick={() => {
-                setTypingModel(false);
-                pickModel('');
-              }}
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-faint hover:text-fg"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        ) : (
-          <select
-            aria-label={`${label} 模型`}
-            value={model}
-            onChange={(e) => pickModel(e.target.value)}
-            className="fb-select"
-          >
-            <option value="">
-              默认模型{catalog?.default_model ? `（${catalog.default_model}）` : ''}
-            </option>
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.display_name || m.id}
-              </option>
-            ))}
-            <option value={MANUAL_MODEL}>输入其他模型…</option>
-          </select>
-        )}
-        <select
-          aria-label={`${label} 思考等级`}
-          title={catalog?.effort_note ?? undefined}
-          value={spec.thinking_level}
-          onChange={(e) => patchSpec({ thinking_level: e.target.value as ThinkingLevel })}
-          className="fb-select"
-        >
-          <option value="default">思考 默认</option>
-          {efforts.map((level) => (
-            <option key={level} value={level}>
-              思考 {level}
-            </option>
-          ))}
-        </select>
+        <AgentModelFields
+          label={label}
+          spec={spec}
+          agents={agents}
+          allowCustom
+          onChange={patchSpec}
+        />
         <div className="flex items-center justify-end gap-2">
           {stage === 'integrate' ? (
             // Always on. The spacer keeps the columns aligned with the rows above.
@@ -207,6 +123,23 @@ export function StageRow({ stage, config, agents, onChange }: StageRowProps) {
           本机没有找到 {catalog.display_name}，任务会在这个阶段失败。
         </p>
       )}
+
+      <div className={active ? '' : 'opacity-50'}>
+        <AgentFallbackList
+          label={label}
+          primary={spec}
+          fallbacks={fallbacks}
+          agents={agents}
+          allowCustom
+          onChangeChain={(nextPrimary, nextFallbacks) =>
+            onChange((prev) => ({
+              ...prev,
+              spec: nextPrimary,
+              fallback_specs: nextFallbacks,
+            }))
+          }
+        />
+      </div>
 
       {open && (
         <div className="mt-3 space-y-4 border-t border-line pt-4">

@@ -68,6 +68,7 @@ async fn graceful_process_group_termination_preserves_session_id() {
         AgentRunOptions {
             agent: AgentKind::Codex,
             expected_stage: None,
+            output_matcher: None,
             command: built,
             prompt_text: "test prompt".to_string(),
             schema_json: None,
@@ -155,6 +156,7 @@ async fn custom_and_direct_proxy_env_vars_reach_agent_subprocess() {
         AgentRunOptions {
             agent: AgentKind::Codex,
             expected_stage: None,
+            output_matcher: None,
             command: built.clone(),
             prompt_text: "hi".to_string(),
             schema_json: None,
@@ -193,6 +195,7 @@ async fn custom_and_direct_proxy_env_vars_reach_agent_subprocess() {
         AgentRunOptions {
             agent: AgentKind::Codex,
             expected_stage: None,
+            output_matcher: None,
             command: built,
             prompt_text: "hi".to_string(),
             schema_json: None,
@@ -273,6 +276,7 @@ async fn agy_exit_zero_with_denied_actions_and_no_handoff_is_marked_failed() {
         AgentRunOptions {
             agent: AgentKind::Agy,
             expected_stage: None,
+            output_matcher: None,
             command: built,
             prompt_text: "analyze".to_string(),
             schema_json: None,
@@ -348,6 +352,7 @@ async fn claude_nonzero_exit_with_empty_stderr_surfaces_stdout_api_error() {
         AgentRunOptions {
             agent: AgentKind::Claude,
             expected_stage: None,
+            output_matcher: None,
             command: built,
             prompt_text: "analyze".to_string(),
             schema_json: None,
@@ -421,6 +426,7 @@ async fn agy_exit_zero_with_denied_action_but_valid_handoff_still_completes() {
         AgentRunOptions {
             agent: AgentKind::Agy,
             expected_stage: None,
+            output_matcher: None,
             command: built,
             prompt_text: "analyze".to_string(),
             schema_json: None,
@@ -492,6 +498,7 @@ async fn agy_exit_zero_with_error_status_is_marked_failed() {
         AgentRunOptions {
             agent: AgentKind::Agy,
             expected_stage: None,
+            output_matcher: None,
             command: built,
             prompt_text: "analyze".to_string(),
             schema_json: None,
@@ -567,6 +574,7 @@ async fn agy_runner_enforces_expected_stage_for_nested_structured_output() {
         AgentRunOptions {
             agent: AgentKind::Agy,
             expected_stage: Some(StageKind::Implement),
+            output_matcher: None,
             command: built,
             prompt_text: "implement".to_string(),
             schema_json: None,

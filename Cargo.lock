@@ -489,6 +489,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "flowbench-feishu"
+version = "0.1.0"
+dependencies = [
+ "flowbench-agent",
+ "flowbench-core",
+ "flowbench-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "flowbench-git"
 version = "0.1.0"
 dependencies = [
@@ -529,13 +544,17 @@ dependencies = [
  "chrono",
  "flowbench-agent",
  "flowbench-core",
+ "flowbench-feishu",
  "flowbench-git",
  "flowbench-github",
  "flowbench-store",
  "flowbench-testkit",
+ "futures",
+ "hex",
  "notify",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
@@ -587,6 +606,7 @@ dependencies = [
  "clap",
  "flowbench-agent",
  "flowbench-core",
+ "flowbench-feishu",
  "flowbench-git",
  "flowbench-github",
  "flowbench-orchestrator",

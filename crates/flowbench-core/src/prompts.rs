@@ -1076,3 +1076,130 @@ pub fn render_auto_continue_prompt(
         schema_pretty = schema_pretty,
     )
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct PriorAttemptHandoff {
+    pub attempt: i32,
+    pub agent_label: String,
+    pub model: Option<String>,
+    pub last_progress: i32,
+    pub last_step: Option<String>,
+    pub transcript_rel_path: String,
+    pub recent_summary: Option<String>,
+    pub key_actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MidStageWorkspaceSnapshot {
+    pub new_commits: Vec<String>,
+    pub git_status_short: String,
+    pub git_diff_stat: String,
+    pub rebase_or_merge_in_progress: bool,
+}
+
+/// Renders an authoritative cross-Agent mid-stage handoff appendix when one or more earlier
+/// Agents made progress in the current stage before hitting a rate limit / quota cap.
+///
+/// Appended to the stage prompt so the takeover Agent reads the sanitized session transcript
+/// saved inside `.flowbench/runs/<run_id>/handoff_transcript.md` and continues from existing
+/// worktree changes rather than starting over.
+pub fn render_rate_limit_handoff_section(
+    stage: StageKind,
+    attempts: &[PriorAttemptHandoff],
+    workspace: Option<&MidStageWorkspaceSnapshot>,
+) -> String {
+    if attempts.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n\n---\n\n# FlowBench 跨 Agent 限额接力上下文（{} 阶段）\n\n",
+        stage.display_name()
+    ));
+    out.push_str(
+        "前序 Agent 在执行本阶段中途触发了额度/速率限制被自动切换，你正在**无缝接力继续完成本阶段**。\n\n",
+    );
+
+    out.push_str("## 前序会话轨迹与交接文件\n");
+    for att in attempts {
+        let model_part = att
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| format!(" / `{m}`"))
+            .unwrap_or_default();
+        let step_part = att
+            .last_step
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("（最后步骤：{s}）"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- **第 {} 次尝试 · {}{}** · 进度 `{}%`{}\n",
+            att.attempt, att.agent_label, model_part, att.last_progress, step_part
+        ));
+        out.push_str(&format!(
+            "  - 会话交接摘录：`{}`（位于当前 Worktree 内，可直接读取获取完整思路与工具记录）\n",
+            att.transcript_rel_path
+        ));
+        if let Some(summary) = att
+            .recent_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!("  - 关键进展摘录：{summary}\n"));
+        }
+        if !att.key_actions.is_empty() {
+            out.push_str("  - 已执行的关键操作：\n");
+            for act in att.key_actions.iter().take(12) {
+                out.push_str(&format!("    - {act}\n"));
+            }
+        }
+    }
+
+    if let Some(ws) = workspace {
+        let has_ws_info = !ws.new_commits.is_empty()
+            || !ws.git_status_short.trim().is_empty()
+            || !ws.git_diff_stat.trim().is_empty()
+            || ws.rebase_or_merge_in_progress;
+        if has_ws_info {
+            out.push_str("\n## 当前 Worktree 代码现场\n");
+            if ws.rebase_or_merge_in_progress {
+                out.push_str("- **注意**：当前 Worktree 正处于进行中的 `git rebase` / `git merge` 状态，请先运行 `git status` 检查冲突与进度后再继续。\n");
+            }
+            if !ws.new_commits.is_empty() {
+                out.push_str("- 本分支相对基线已有的提交：\n");
+                for c in ws.new_commits.iter().take(10) {
+                    out.push_str(&format!("  - `{c}`\n"));
+                }
+            }
+            if !ws.git_status_short.trim().is_empty() {
+                out.push_str(&format!(
+                    "- `git status --short`：\n```text\n{}\n```\n",
+                    ws.git_status_short.trim()
+                ));
+            }
+            if !ws.git_diff_stat.trim().is_empty() {
+                out.push_str(&format!(
+                    "- `git diff --stat`：\n```text\n{}\n```\n",
+                    ws.git_diff_stat.trim()
+                ));
+            }
+        }
+    }
+
+    out.push_str("\n## 接力执行要求\n");
+    out.push_str("1. **先读交接记录再动手**：优先读取上方 `.flowbench/runs/.../handoff_transcript.md`（并结合 `git status` / `git diff`）了解前序 Agent 已经定位到的根因、已修改的文件和已验证的结论。\n");
+    if matches!(stage, StageKind::Implement | StageKind::Integrate) {
+        out.push_str("2. **不要推倒重来**：保留前序 Agent 已正确完成的代码修改与测试，核查并补全中途截断的半成品改动，完成剩余实现、构建与验证（如配置允许提交，再统一完成本地 `git commit`）。\n");
+    } else {
+        out.push_str("2. **复用已有发现**：在前序 Agent 已核查的代码证据基础上直接补齐尚未核实的部分，避免重复无效检索。\n");
+    }
+    out.push_str("3. 全部完成后，仍严格按本阶段原始 JSON Schema 输出完整终态 JSON。\n");
+
+    out
+}

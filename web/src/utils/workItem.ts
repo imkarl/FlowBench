@@ -38,6 +38,7 @@ export const STATUS_META: Record<
   failed: { label: '失败', tone: 'danger', icon: CircleX },
   paused_by_user: { label: '已暂停', tone: 'neutral', icon: PauseCircle },
   waiting_external: { label: '等待回复', tone: 'neutral', icon: Clock },
+  waiting_quota: { label: '等待限额', tone: 'warn', icon: Clock },
   delivered: { label: '已交付', tone: 'neutral', icon: CheckCircle2 },
   completed: { label: '已完成', tone: 'neutral', icon: CheckCircle2 },
   cancelled: { label: '已取消', tone: 'neutral', icon: Ban },
@@ -92,11 +93,11 @@ export function isRunning(status: WorkItemStatus): boolean {
 }
 
 export function canPause(status: WorkItemStatus): boolean {
-  return status === 'queued' || isRunning(status);
+  return status === 'queued' || status === 'waiting_quota' || isRunning(status);
 }
 
 export function canResume(status: WorkItemStatus): boolean {
-  return status === 'paused_by_user' || status === 'waiting_external';
+  return status === 'paused_by_user' || status === 'waiting_external' || status === 'waiting_quota';
 }
 
 export function canCancel(status: WorkItemStatus): boolean {
@@ -162,7 +163,9 @@ export function resolveStages(
           return 'paused';
         case 'failed':
         case 'timed_out':
-          return 'failed';
+          return latest.rate_limited && currentStage === stage && status === 'waiting_quota'
+            ? 'paused'
+            : 'failed';
         case 'cancelled':
           return 'cancelled';
       }
@@ -177,6 +180,7 @@ export function resolveStages(
           return 'blocked';
         case 'paused_by_user':
         case 'waiting_external':
+        case 'waiting_quota':
           return 'paused';
         case 'cancelled':
           return 'cancelled';

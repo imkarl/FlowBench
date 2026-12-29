@@ -29,6 +29,7 @@ GitHub Search API (ETag + 速率感知) ──▶ flowbench-github ──▶ flo
 | `flowbench-store` | SQLite WAL 持久化、迁移脚本、WorkItem/StageRun/DecisionBlocker/Checkpoint 状态守卫与批量暂停/恢复/取消事务 |
 | `flowbench-agent` | 四款真实 Agent CLI (`claude`/`codex`/`agy`/`opencode`) + 自定义模板适配器、CodeMux shim 跳过、环境净化、NDJSON 实时流解析、动态模型探测与进程组优雅管控 |
 | `flowbench-github` | 原生 GitHub Search Query 规范化 (`repo:` 补全、`@me` 展开、`is:issue` + 响应侧排除 PR)、ETag 304、速率退避、Webhook HMAC-SHA256 验签与 PR/评论交付 |
+| `flowbench-feishu` | 通过官方 `lark-cli` 只读访问飞书表格：链接白名单校验、单元格 / 浮动图 / 合并单元格归一化、截断续读、图片下载与错误提示。只封装固定的读取命令，不提供通用执行入口 |
 | `flowbench-git` | 按仓库串行加锁防 `.git/config` 竞争的并发 Worktree 管理、`.flowbench/` 排除、实时统一 Diff/Stat 采集与显式推送 |
 | `flowbench-orchestrator` | 并发调度器、4 阶段流水线状态机（Analysis → Plan → Implement → Verify）、全阶段卡点自动暂停、Verify Fix-Loop、L3 文件监听与 SSE 事件广播 |
 | `flowbench-service` | macOS LaunchAgent (`dev.flowbench.flowbenchd`, Aqua 会话 + 净化 `PATH`)、Linux `systemd --user`、Windows 自启及本地终端/浏览器唤起 |
@@ -41,3 +42,14 @@ GitHub Search API (ETag + 速率感知) ──▶ flowbench-github ──▶ flo
 2. **卡点态启停守卫**：处于 `paused_for_decision` 状态的任务严禁手动暂停或手动恢复（REST API 返回 `409 Conflict`；批量 `pause-all` / `resume-all` 自动跳过并在响应 `skipped_decision_ids` 中报告）。
 3. **永不删记录与防重触发**：单条或批量暂停、恢复、取消仅变更状态并优雅终止进程组，严格保留数据库记录、阶段日志、卡点方案、Worktree 与终端恢复命令；已取消的 Issue 不会被后续 GitHub 轮询自动重新入队。
 4. **端口配置优先级**：`--host/--port` > `FLOWBENCH_HOST`/`FLOWBENCH_PORT` > `config.toml` > 默认 `127.0.0.1:1024`。非回环监听（如 `0.0.0.0`）自动强制启用 Bearer Token 鉴权。
+5. **限额自动切换与跨 Agent 接力**：每个流水线阶段（及 `import_enrich`）支持配置任意长度的有序 Agent 优先级列表（`spec` + `fallback_specs`）。**仅在触发限额 / 配额耗尽时**自动切换：将受限 Agent/模型写入持久化共享冷却池 `agent_cooldowns`（优先读取精确 `resetsAt` 时间戳），若中途已产生进展或代码改动则将清洗后的会话交接摘录写入 `.flowbench/runs/<run_id>/handoff_transcript.md` 并附带 Worktree 现场交由下一优先级 Agent 接力续跑；当所有候选均处于冷却时，任务自动进入 `waiting_quota` 释放并发槽位并在冷却到期或手动解除冷却后自动唤醒继续执行。超时、权限被拒、普通崩溃与业务卡点不触发切换。
+
+## 4. 从在线表格导入任务
+
+导入由 `flowbench-orchestrator::imports::ImportService` 驱动，规则（筛选、前缀、重复与信息不全判断、正文拼接）是 `flowbench-core::imports` 中的纯函数，以服务端结果为准，前端只做即时预览。
+
+- **数据**：`import_sessions` / `import_rows` 保存向导进度，刷新或重启后可继续，7 天未操作自动清理；`import_records` 记录每行导入过的任务，任务删除后关联置空，因此编号复用不会误判；`import_profiles` 按表头组合记住列设置。
+- **任务**：`source_kind` 仍为 `problem`，`html_url` 指向来源工作表。创建任务、写入导入记录与标记行在同一事务内完成，失败后重试不会重复创建。提交前会再查一次重复，发现新的重复返回 409 并退回重复确认。
+- **图片**：并发 4 下载到 `uploads/`，未完成的导入所引用的图片不会被孤儿清理删除。导出权限被拒时提示原因，不改走预览接口。
+- **Agent 补全**：在临时的 detached worktree 中以只读权限逐行运行（并发 2、超时 5 分钟、可取消），不占用流水线并发，结束后删除 worktree。Agent 及备选优先级取自流水线配置的 `import_enrich` / `import_enrich_fallbacks`（支持仓库独立配置），未设置时跟随「分诊分析」阶段的优先级链，单次导入可临时更换；共用全局 `agent_cooldowns` 冷却池，全部候选限额时进入 `waiting_quota` 等待到期自动恢复。结果必须经用户审核才能导入，推断内容会写入任务的「补全说明」。
+- **进度**：通过 SSE 事件 `import_session_updated` 推送。

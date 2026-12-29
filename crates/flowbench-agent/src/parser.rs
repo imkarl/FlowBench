@@ -1,9 +1,19 @@
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flowbench_core::{
-    AgentKind, PROGRESS_MARKER_PREFIX, ProgressPayload, StageKind, UnifiedRunEvent,
+    AgentKind, CooldownScope, PROGRESS_MARKER_PREFIX, ProgressPayload, StageKind, UnifiedRunEvent,
     describe_stage_handoff_mismatch, validate_stage_handoff,
 };
 use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitDiagnostics {
+    pub scope: CooldownScope,
+    pub reason: String,
+    /// Exact reset timestamp when reported by the provider/CLI, if available.
+    pub resets_at: Option<DateTime<Utc>>,
+    /// Optional provider limit window kind (e.g. `five_hour`, `seven_day`).
+    pub limit_type: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFailureDiagnostics {
@@ -15,6 +25,9 @@ pub struct RunFailureDiagnostics {
     /// Explicit stream-level error reported by the agent (e.g. Claude `is_error: true`,
     /// Agy `result.status != SUCCESS`, Codex `turn.failed` / `error`).
     pub stream_error: Option<String>,
+    /// Detected quota / rate-limit exhaustion diagnostics (strictly populated ONLY when the
+    /// agent hit a rate limit or quota cap — never on normal crashes, timeouts, or permission denials).
+    pub rate_limit: Option<RateLimitDiagnostics>,
     /// Diagnostic note if a structured_output envelope was observed but rejected because
     /// it did not match the expected stage schema (e.g. stale previous-stage JSON on `--resume`).
     pub rejected_structured_output: Option<String>,
@@ -87,13 +100,38 @@ pub struct ParsedLineDelta {
     pub cost_usd: Option<f64>,
 }
 
+/// Decides which JSON object in an agent's output is the final result.
+#[derive(Debug, Clone, Copy)]
+enum ExpectedOutput {
+    Stage(Option<StageKind>),
+    /// Runs outside the stage pipeline supply their own check.
+    Custom(fn(&Value) -> bool),
+}
+
+impl ExpectedOutput {
+    fn matches(self, val: &Value) -> bool {
+        match self {
+            Self::Stage(Some(stage)) => validate_stage_handoff(stage, val),
+            Self::Stage(None) => looks_like_stage_handoff(val),
+            Self::Custom(check) => check(val),
+        }
+    }
+
+    fn stage(self) -> Option<StageKind> {
+        match self {
+            Self::Stage(stage) => stage,
+            Self::Custom(_) => None,
+        }
+    }
+}
+
 /// Stateful stream parser that normalizes NDJSON events across Claude, Codex, Agy, OpenCode,
 /// and custom agents while extracting session IDs, `[FLOWBENCH_PROGRESS]` lines, token usage,
 /// heuristic progress, permission denials, stream errors, and final structured JSON handoffs.
 #[derive(Debug)]
 pub struct StreamParser {
     agent: AgentKind,
-    expected_stage: Option<StageKind>,
+    expected: ExpectedOutput,
     captured_session_id: Option<String>,
     last_progress: i32,
     last_explicit_progress: Option<i32>,
@@ -104,6 +142,7 @@ pub struct StreamParser {
     tool_errors: Vec<String>,
     stream_error: Option<String>,
     stream_error_is_terminal: bool,
+    rate_limit: Option<RateLimitDiagnostics>,
     rejected_structured_output: Option<String>,
     total_input_tokens: i64,
     total_output_tokens: i64,
@@ -114,7 +153,7 @@ impl StreamParser {
     pub fn new(agent: AgentKind, preassigned_session_id: Option<String>) -> Self {
         Self {
             agent,
-            expected_stage: None,
+            expected: ExpectedOutput::Stage(None),
             captured_session_id: preassigned_session_id,
             last_progress: 0,
             last_explicit_progress: None,
@@ -125,6 +164,7 @@ impl StreamParser {
             tool_errors: Vec::new(),
             stream_error: None,
             stream_error_is_terminal: false,
+            rate_limit: None,
             rejected_structured_output: None,
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -133,7 +173,13 @@ impl StreamParser {
     }
 
     pub fn with_expected_stage(mut self, stage: Option<StageKind>) -> Self {
-        self.expected_stage = stage;
+        self.expected = ExpectedOutput::Stage(stage);
+        self
+    }
+
+    /// Accepts JSON objects passing `check` as the final result instead of stage handoffs.
+    pub fn with_output_matcher(mut self, check: fn(&Value) -> bool) -> Self {
+        self.expected = ExpectedOutput::Custom(check);
         self
     }
 
@@ -142,6 +188,7 @@ impl StreamParser {
             denied_actions: self.denied_actions.clone(),
             tool_errors: self.tool_errors.clone(),
             stream_error: self.stream_error.clone(),
+            rate_limit: self.rate_limit.clone(),
             rejected_structured_output: self.rejected_structured_output.clone(),
             last_explicit_progress: self.last_explicit_progress,
             last_explicit_progress_step: self.last_explicit_progress_step.clone(),
@@ -173,7 +220,7 @@ impl StreamParser {
         if let Some(v) = &self.final_structured_output {
             return Some(v.clone());
         }
-        extract_json_object_for_stage(&self.accumulated_text, self.expected_stage)
+        extract_expected_json(&self.accumulated_text, self.expected)
     }
 
     pub fn feed_line(&mut self, raw_line: &str) -> ParsedLineDelta {
@@ -302,15 +349,18 @@ impl StreamParser {
             delta.stream_error = Some(err_msg);
         }
 
+        if let Some(rl) = extract_rate_limit_event(&self.agent, &json) {
+            self.rate_limit = Some(merge_rate_limit(self.rate_limit.take(), rl));
+        }
+
         // 4. Structured output envelope detection (skip error result envelopes)
         if !(terminal_ev && delta.stream_error.is_some()) {
-            let (structured, mismatch_note) =
-                extract_structured_result(&json, self.expected_stage);
+            let (structured, mismatch_note) = extract_structured_result(&json, self.expected);
             if let Some(structured) = structured {
                 self.final_structured_output = Some(structured.clone());
                 self.rejected_structured_output = None;
                 delta.structured_output = Some(structured);
-            } else if matches_stage_handoff(self.expected_stage, &json) {
+            } else if self.expected.matches(&json) {
                 self.final_structured_output = Some(json.clone());
                 self.rejected_structured_output = None;
                 delta.structured_output = Some(json.clone());
@@ -503,16 +553,9 @@ fn extract_text_chunks(json: &Value) -> Vec<String> {
     out
 }
 
-fn matches_stage_handoff(expected_stage: Option<StageKind>, val: &Value) -> bool {
-    match expected_stage {
-        Some(stage) => validate_stage_handoff(stage, val),
-        None => looks_like_stage_handoff(val),
-    }
-}
-
 fn extract_structured_result(
     json: &Value,
-    expected_stage: Option<StageKind>,
+    expected: ExpectedOutput,
 ) -> (Option<Value>, Option<String>) {
     let mut mismatch_note: Option<String> = None;
 
@@ -525,37 +568,37 @@ fn extract_structured_result(
     .flatten()
     {
         if candidate.is_object() {
-            if matches_stage_handoff(expected_stage, candidate) {
+            if expected.matches(candidate) {
                 return (Some(candidate.clone()), None);
             }
-            if let Some(stage) = expected_stage {
+            if let Some(stage) = expected.stage() {
                 mismatch_note = Some(describe_stage_handoff_mismatch(stage, candidate));
             }
         }
     }
 
     if let Some(res) = json.get("result") {
-        if res.is_object() && matches_stage_handoff(expected_stage, res) {
+        if res.is_object() && expected.matches(res) {
             return (Some(res.clone()), None);
         }
         if let Some(s) = res.as_str()
-            && let Some(parsed) = extract_json_object_for_stage(s, expected_stage)
+            && let Some(parsed) = extract_expected_json(s, expected)
         {
             return (Some(parsed), None);
         }
         if let Some(s) = res.get("response").and_then(Value::as_str)
-            && let Some(parsed) = extract_json_object_for_stage(s, expected_stage)
+            && let Some(parsed) = extract_expected_json(s, expected)
         {
             return (Some(parsed), None);
         }
     }
     if let Some(text) = json.pointer("/item/text").and_then(Value::as_str)
-        && let Some(parsed) = extract_json_object_for_stage(text, expected_stage)
+        && let Some(parsed) = extract_expected_json(text, expected)
     {
         return (Some(parsed), None);
     }
     if let Some(text) = json.pointer("/part/text").and_then(Value::as_str)
-        && let Some(parsed) = extract_json_object_for_stage(text, expected_stage)
+        && let Some(parsed) = extract_expected_json(text, expected)
     {
         return (Some(parsed), None);
     }
@@ -584,6 +627,15 @@ pub fn extract_json_object_for_stage(
     text: &str,
     expected_stage: Option<StageKind>,
 ) -> Option<Value> {
+    extract_expected_json(text, ExpectedOutput::Stage(expected_stage))
+}
+
+/// Like [`extract_json_object_for_stage`], with a caller-supplied check.
+pub fn extract_json_object_matching(text: &str, check: fn(&Value) -> bool) -> Option<Value> {
+    extract_expected_json(text, ExpectedOutput::Custom(check))
+}
+
+fn extract_expected_json(text: &str, expected: ExpectedOutput) -> Option<Value> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -591,7 +643,7 @@ pub fn extract_json_object_for_stage(
 
     // 1. Direct JSON parse
     if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-        && matches_stage_handoff(expected_stage, &v)
+        && expected.matches(&v)
     {
         return Some(v);
     }
@@ -610,7 +662,7 @@ pub fn extract_json_object_for_stage(
     }
     for cand in candidates.into_iter().rev() {
         if let Ok(v) = serde_json::from_str::<Value>(cand)
-            && matches_stage_handoff(expected_stage, &v)
+            && expected.matches(&v)
         {
             return Some(v);
         }
@@ -628,7 +680,7 @@ pub fn extract_json_object_for_stage(
     for start in brace_starts.into_iter().rev() {
         let mut iter = serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<Value>();
         if let Some(Ok(v)) = iter.next()
-            && matches_stage_handoff(expected_stage, &v)
+            && expected.matches(&v)
         {
             return Some(v);
         }
@@ -1062,4 +1114,466 @@ fn truncate(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+fn parse_unix_timestamp(val: &Value) -> Option<DateTime<Utc>> {
+    if let Some(secs) = val.as_i64() {
+        let normalized = if secs > 10_000_000_000 {
+            secs / 1000
+        } else {
+            secs
+        };
+        return DateTime::from_timestamp(normalized, 0);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(secs) = trimmed.parse::<i64>() {
+            let normalized = if secs > 10_000_000_000 {
+                secs / 1000
+            } else {
+                secs
+            };
+            return DateTime::from_timestamp(normalized, 0);
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+fn merge_rate_limit(
+    existing: Option<RateLimitDiagnostics>,
+    incoming: RateLimitDiagnostics,
+) -> RateLimitDiagnostics {
+    match existing {
+        None => incoming,
+        Some(prev) => {
+            let scope = if prev.scope == CooldownScope::Agent
+                || incoming.scope == CooldownScope::Agent
+            {
+                CooldownScope::Agent
+            } else {
+                CooldownScope::Model
+            };
+            let resets_at = incoming.resets_at.or(prev.resets_at);
+            let limit_type = incoming.limit_type.or(prev.limit_type);
+            let reason = if !incoming.reason.is_empty()
+                && (prev.reason.is_empty() || incoming.reason.len() >= prev.reason.len())
+            {
+                incoming.reason
+            } else {
+                prev.reason
+            };
+            RateLimitDiagnostics {
+                scope,
+                reason,
+                resets_at,
+                limit_type,
+            }
+        }
+    }
+}
+
+fn extract_rate_limit_event(agent: &AgentKind, json: &Value) -> Option<RateLimitDiagnostics> {
+    let ev_type = json
+        .get("type")
+        .or_else(|| json.get("event"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    // 1. Claude explicit `rate_limit_event`: ONLY trigger on `status == "rejected"`
+    //    (explicitly ignore `allowed` / `allowed_warning`).
+    if ev_type == "rate_limit_event"
+        && let Some(info) = json.get("rate_limit_info")
+    {
+        let status = info
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status.eq_ignore_ascii_case("rejected") {
+            let limit_type = info
+                .get("rateLimitType")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let resets_at = info.get("resetsAt").and_then(parse_unix_timestamp).or_else(|| {
+                limit_type.as_deref().and_then(|lt| {
+                    info.pointer(&format!("/unifiedWindows/{lt}/resetsAt"))
+                        .and_then(parse_unix_timestamp)
+                })
+            });
+            let reason = match limit_type.as_deref() {
+                Some("five_hour") => "Claude 5-hour usage limit reached".to_string(),
+                Some("seven_day") => "Claude 7-day usage limit reached".to_string(),
+                Some(other) => format!("Claude rate limit rejected ({other})"),
+                None => "Claude rate limit rejected".to_string(),
+            };
+            return Some(RateLimitDiagnostics {
+                scope: CooldownScope::Agent,
+                reason,
+                resets_at,
+                limit_type,
+            });
+        }
+        return None;
+    }
+
+    // 2. Claude synthetic API error assistant message or terminal `is_error: true` result
+    let is_claude_error = json.get("is_error").and_then(Value::as_bool) == Some(true)
+        || json.get("is_api_error_message").and_then(Value::as_bool) == Some(true);
+    if is_claude_error {
+        let api_status = json.get("api_error_status").and_then(Value::as_i64);
+        let api_error = json.get("api_error").and_then(Value::as_str).unwrap_or("");
+        let api_error_type = json
+            .get("api_error_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let err_field = json.get("error").and_then(Value::as_str).unwrap_or("");
+
+        let structured_rl = api_status == Some(429)
+            || api_error.eq_ignore_ascii_case("usage_limit_reached")
+            || api_error_type.eq_ignore_ascii_case("rate_limit_error")
+            || err_field.eq_ignore_ascii_case("rate_limit");
+
+        let stream_err = extract_stream_error(json);
+        let text_rl = stream_err
+            .as_deref()
+            .is_some_and(looks_like_rate_limit_error_text);
+
+        if structured_rl || text_rl {
+            let rl_info = json
+                .pointer("/api_error_params/rate_limit_info")
+                .or_else(|| json.get("rate_limit_info"));
+            let resets_at = rl_info
+                .and_then(|v| v.get("resetsAt"))
+                .and_then(parse_unix_timestamp)
+                .or_else(|| {
+                    stream_err
+                        .as_deref()
+                        .and_then(|s| parse_retry_after_hint(s, Utc::now()))
+                });
+            let limit_type = rl_info
+                .and_then(|v| v.get("rateLimitType"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    json.pointer("/api_error_params/limit_kind")
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            let reason = json
+                .pointer("/api_error_params/plan_limit_line")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate(s, 300))
+                .or(stream_err)
+                .unwrap_or_else(|| "Agent rate limit / quota exhausted".to_string());
+            let is_account_wide = matches!(agent, AgentKind::Claude)
+                && (api_error.eq_ignore_ascii_case("usage_limit_reached")
+                    || matches!(
+                        limit_type.as_deref(),
+                        Some("five_hour" | "seven_day" | "session")
+                    )
+                    || is_account_wide_limit_text(&reason));
+            return Some(RateLimitDiagnostics {
+                scope: if is_account_wide {
+                    CooldownScope::Agent
+                } else {
+                    default_cooldown_scope_for_agent(agent, &reason)
+                },
+                reason,
+                resets_at,
+                limit_type,
+            });
+        }
+    }
+
+    // 3. Codex / Agy / OpenCode / Custom explicit error events or non-SUCCESS result envelopes
+    let is_error_envelope = matches!(ev_type, "error" | "turn.failed" | "session.error")
+        || json
+            .pointer("/result/status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("SUCCESS"))
+        || json.pointer("/result/error").is_some();
+
+    if is_error_envelope {
+        let err_obj = json
+            .pointer("/result/error")
+            .or_else(|| json.get("error"))
+            .unwrap_or(json);
+        let code_is_429 = err_obj.get("code").and_then(Value::as_i64) == Some(429)
+            || err_obj.get("status").and_then(Value::as_i64) == Some(429)
+            || err_obj.get("status_code").and_then(Value::as_i64) == Some(429);
+        let status_is_rl = err_obj
+            .get("status")
+            .or_else(|| err_obj.get("code"))
+            .or_else(|| err_obj.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| {
+                let low = s.to_ascii_lowercase();
+                low.contains("resource_exhausted")
+                    || low.contains("rate_limit")
+                    || low.contains("insufficient_quota")
+                    || low.contains("usage_limit")
+                    || low.contains("quota_exceeded")
+                    || low == "too_many_requests"
+            });
+
+        let stream_err = extract_stream_error(json);
+        let text_rl = stream_err
+            .as_deref()
+            .is_some_and(looks_like_rate_limit_error_text);
+
+        if code_is_429 || status_is_rl || text_rl {
+            let reason = stream_err.unwrap_or_else(|| "Agent rate limit / quota exhausted".to_string());
+            let resets_at = err_obj
+                .get("resets_at")
+                .or_else(|| err_obj.get("resetsAt"))
+                .or_else(|| err_obj.get("reset_at"))
+                .and_then(parse_unix_timestamp)
+                .or_else(|| {
+                    err_obj
+                        .get("retry_after")
+                        .or_else(|| err_obj.get("retry_after_secs"))
+                        .or_else(|| err_obj.get("retryAfter"))
+                        .and_then(Value::as_i64)
+                        .filter(|s| *s > 0)
+                        .map(|s| Utc::now() + ChronoDuration::seconds(s))
+                })
+                .or_else(|| parse_retry_after_hint(&reason, Utc::now()));
+            return Some(RateLimitDiagnostics {
+                scope: default_cooldown_scope_for_agent(agent, &reason),
+                reason,
+                resets_at,
+                limit_type: None,
+            });
+        }
+    }
+
+    None
+}
+
+/// Strictly classifies whether a **failed** Agent run failed due to quota / rate-limit exhaustion.
+/// Never triggers on permission denials, normal crashes, or arbitrary source code output.
+pub fn detect_rate_limit_from_failure(
+    agent: &AgentKind,
+    diagnostics: &RunFailureDiagnostics,
+    stderr_excerpt: &str,
+    accumulated_text: &str,
+) -> Option<RateLimitDiagnostics> {
+    if let Some(mut rl) = diagnostics.rate_limit.clone() {
+        if let Some(stream_err) = &diagnostics.stream_error
+            && !stream_err.trim().is_empty()
+            && stream_err.len() > rl.reason.len()
+            && looks_like_rate_limit_error_text(stream_err)
+        {
+            rl.reason = truncate(stream_err.trim(), 300);
+        }
+        if rl.resets_at.is_none() {
+            rl.resets_at = parse_retry_after_hint(&rl.reason, Utc::now())
+                .or_else(|| parse_retry_after_hint(stderr_excerpt, Utc::now()));
+        }
+        return Some(rl);
+    }
+
+    if diagnostics.has_permission_denial() {
+        return None;
+    }
+
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(se) = diagnostics
+        .stream_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(se);
+    }
+    let trimmed_stderr = stderr_excerpt.trim();
+    if !trimmed_stderr.is_empty() {
+        candidates.push(trimmed_stderr);
+    }
+    if candidates.is_empty() {
+        let trimmed_acc = accumulated_text.trim();
+        if !trimmed_acc.is_empty() && trimmed_acc.chars().count() <= 2000 {
+            candidates.push(trimmed_acc);
+        }
+    }
+
+    for text in candidates {
+        if looks_like_rate_limit_error_text(text) {
+            let reason = extract_most_relevant_rate_limit_line(text);
+            let resets_at = parse_retry_after_hint(text, Utc::now());
+            return Some(RateLimitDiagnostics {
+                scope: default_cooldown_scope_for_agent(agent, &reason),
+                reason,
+                resets_at,
+                limit_type: None,
+            });
+        }
+    }
+
+    None
+}
+
+pub fn looks_like_rate_limit_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "usage_limit_reached",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "rate_limit_reached",
+        "ratelimiterror",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "status: 429",
+        "status code 429",
+        "code 429",
+        "code: 429",
+        "error 429",
+        "429 resource_exhausted",
+        "you've hit your 5-hour limit",
+        "hit your 5-hour limit",
+        "5-hour limit",
+        "5 hour limit",
+        "weekly limit",
+        "usage limit reached",
+        "hit your usage limit",
+        "hit your limit",
+        "reached your usage limit",
+        "quota exceeded",
+        "quota_exceeded",
+        "exceeded your current quota",
+        "insufficient_quota",
+        "resource_exhausted",
+        "resource has been exhausted",
+        "quota exhausted",
+        "capacity exhausted",
+        "model capacity exhausted",
+        "credits exhausted",
+        "out of credits",
+        "usage cap reached",
+        "rate limit exceeded",
+        "rate limit reached",
+        "额度已用尽",
+        "配额已用尽",
+        "超出配额",
+        "达到限额",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn is_account_wide_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("5-hour")
+        || lower.contains("5 hour")
+        || lower.contains("five_hour")
+        || lower.contains("7-day")
+        || lower.contains("seven_day")
+        || lower.contains("weekly limit")
+        || lower.contains("usage_limit_reached")
+        || lower.contains("insufficient_quota")
+        || lower.contains("credits exhausted")
+        || lower.contains("out of credits")
+        || lower.contains("hit your")
+        || lower.contains("plan limit")
+}
+
+fn default_cooldown_scope_for_agent(agent: &AgentKind, reason: &str) -> CooldownScope {
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            if is_account_wide_limit_text(reason) {
+                CooldownScope::Agent
+            } else {
+                CooldownScope::Model
+            }
+        }
+        // Agy / OpenCode / Custom host multiple independent model quotas, so cool down the specific
+        // model unless it explicitly indicates account-wide credits/plan exhaustion.
+        AgentKind::Agy | AgentKind::Opencode | AgentKind::Custom(_) => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("out of credits") || lower.contains("credits exhausted") {
+                CooldownScope::Agent
+            } else {
+                CooldownScope::Model
+            }
+        }
+    }
+}
+
+fn extract_most_relevant_rate_limit_line(text: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && looks_like_rate_limit_error_text(trimmed) {
+            return truncate(trimmed, 300);
+        }
+    }
+    truncate(text.trim(), 300)
+}
+
+/// Best-effort extraction of a relative reset wait hint such as `retry after 120s`,
+/// `try again in 15 minutes`, or `resets in 2 hours 30 minutes`.
+pub fn parse_retry_after_hint(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "retry-after:",
+        "retry-after ",
+        "retry after ",
+        "try again in ",
+        "resets in ",
+        "reset in ",
+        "wait ",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = lower[pos + marker.len()..].trim_start();
+            if let Some(total_secs) = parse_leading_duration_secs(rest)
+                && total_secs > 0
+                && total_secs <= 7 * 24 * 3600
+            {
+                return Some(now + ChronoDuration::seconds(total_secs));
+            }
+        }
+    }
+    None
+}
+
+fn parse_leading_duration_secs(s: &str) -> Option<i64> {
+    let mut rest = s;
+    let mut total = 0i64;
+    let mut matched_any = false;
+
+    for _ in 0..3 {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if let Some(after_and) = rest.strip_prefix("and ") {
+            rest = after_and.trim_start();
+        }
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            break;
+        }
+        let num: i64 = rest[..digit_len].parse().ok()?;
+        let after_num = rest[digit_len..].trim_start();
+        let unit_len = after_num
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        let unit = &after_num[..unit_len];
+        let mult = match unit {
+            "" if !matched_any => 1, // e.g. `Retry-After: 120`
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86_400,
+            _ => break,
+        };
+        total = total.saturating_add(num.saturating_mul(mult));
+        matched_any = true;
+        rest = &after_num[unit_len..];
+        if unit.is_empty() {
+            break;
+        }
+    }
+
+    matched_any.then_some(total)
 }
