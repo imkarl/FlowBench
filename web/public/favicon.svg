@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="fb-bg" x1="0.75" y1="0.75" x2="63.25" y2="63.25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141b3a"/>
+      <stop offset="52%" stop-color="#0a0f24"/>
+      <stop offset="100%" stop-color="#040713"/>
+    </linearGradient>
+    <radialGradient id="fb-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(32 32) scale(38)">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.3"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fb-rim" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.68"/>
+      <stop offset="50%" stop-color="#6366f1" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.54"/>
+    </linearGradient>
+    <linearGradient id="fb-arc-top" x1="10" y1="30" x2="50" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="45%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#a5f3fc"/>
+    </linearGradient>
+    <linearGradient id="fb-arc-bot" x1="54" y1="34" x2="14" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.38"/>
+      <stop offset="45%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="fb-core" x1="24" y1="24" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a5f3fc"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15" fill="url(#fb-bg)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="15" fill="url(#fb-glow)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="14.25" stroke="url(#fb-rim)" stroke-width="1.5"/>
+
+  <path d="M 10.01 32.77 A 22 22 0 0 1 51.05 21 A 3.8 3.8 0 0 1 44.47 24.8 A 16.9 16.9 0 0 0 12.51 32.68 A 1.25 1.25 0 0 1 10.01 32.77 Z" fill="url(#fb-arc-top)"/>
+  <path d="M 53.99 31.23 A 22 22 0 0 1 12.95 43 A 3.8 3.8 0 0 1 19.53 39.2 A 16.9 16.9 0 0 0 51.49 31.32 A 1.25 1.25 0 0 1 53.99 31.23 Z" fill="url(#fb-arc-bot)"/>
+  <path d="M 32 23.6 L 40.4 32 L 32 40.4 L 23.6 32 Z" fill="url(#fb-core)"/>
+  <path d="M 32 27.6 L 36.4 32 L 32 36.4 L 27.6 32 Z" fill="#ecfeff"/>
+</svg>
