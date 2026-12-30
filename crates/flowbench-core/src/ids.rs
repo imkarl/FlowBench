@@ -63,9 +63,13 @@ pub fn make_worktree_dir_name(source_kind: &str, number: i64) -> String {
     }
 }
 
+/// Section headings of the problem template (`web/src/utils/problemTemplate.ts`) and of imported
+/// tasks. They name a section, not the problem, so they never become a title.
+const SECTION_HEADINGS: [&str; 5] = ["问题描述", "复现步骤", "现状", "期望结果", "期望表现"];
+
 /// Derives a concise single-line title from a free-form problem description.
 /// Skips lines consisting solely of Markdown images so pasted screenshots on the first line
-/// don't become raw image paths in the task title.
+/// don't become raw image paths in the task title, and skips the template's section headings.
 pub fn derive_problem_title(description: &str) -> String {
     let mut fallback_image_alt: Option<String> = None;
     let mut saw_image_line = false;
@@ -76,7 +80,9 @@ pub fn derive_problem_title(description: &str) -> String {
             .trim()
             .trim_start_matches(['#', '-', '*', '>', ' ', '\t'])
             .trim();
-        if cleaned.is_empty() {
+        if cleaned.is_empty()
+            || (raw.trim_start().starts_with('#') && SECTION_HEADINGS.contains(&cleaned))
+        {
             continue;
         }
         let (is_pure_image, alt) = inspect_markdown_image_line(cleaned);

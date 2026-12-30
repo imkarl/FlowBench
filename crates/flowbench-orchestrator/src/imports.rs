@@ -14,14 +14,15 @@ use flowbench_agent::{
 };
 use flowbench_core::{
     AgentKind, DuplicateAction, DuplicateTask, EnrichOutput, EnrichReview, EnrichStatus,
-    ImportImage, ImportImageStatus, ImportRow, ImportRowContent, ImportRowFields, ImportSession,
-    ImportSheetConfig, ImportSource, ImportStartMode, ImportStep, IncompleteAction, PermissionMode,
-    SessionStrategy, SheetData, SheetIdentity, SheetStatusRef, SheetStatusTarget, StageAgentSpec,
+    ImportImage, ImportImageStatus, ImportRow, ImportRowFields, ImportSession, ImportSheetConfig,
+    ImportSource, ImportStartMode, ImportStep, IncompleteAction, PermissionMode, SessionStrategy,
+    SheetData, SheetIdentity, SheetRowKey, SheetStatusRef, SheetStatusTarget, StageAgentSpec,
     StoreUploadError, WorkItemStatus, build_enrich_prompt, build_import_sections,
-    build_import_task, detect_duplicate, enrich_output_json_schema,
-    extract_referenced_upload_names, extract_row_content, header_signature, incomplete_reasons,
-    looks_like_enrich_output, new_id, prepare_worktree_attachments, row_matches_filters,
-    sheet_headers, spec_candidate_key, store_uploaded_image, suggest_sheet_config,
+    build_import_task, detect_duplicates, enrich_output_json_schema,
+    extract_referenced_upload_names, extract_row_content, header_signature, import_title_prefix,
+    incomplete_reasons, looks_like_enrich_output, new_id, prepare_worktree_attachments,
+    row_matches_filters, sheet_headers, spec_candidate_key, store_uploaded_image,
+    suggest_sheet_config,
 };
 use flowbench_feishu::{LarkCli, LarkError, LarkStatus, parse_sheet_link};
 use flowbench_git::{create_detached_worktree, remove_path_blocking, remove_worktree};
@@ -291,7 +292,7 @@ impl ImportService {
                         },
                     );
                     ImportRowView {
-                        prefix: row.prefix(),
+                        prefix: import_title_prefix(&session.doc_title),
                         skipped: row.is_skipped(),
                         blocking_reason: row.blocking_reason(),
                         task_title,
@@ -513,7 +514,7 @@ impl ImportService {
         let records = self
             .store()
             .list_import_records(&session.repo_id, &session.doc_token)?;
-        let rows: Vec<ImportRow> = fresh
+        let mut rows: Vec<ImportRow> = fresh
             .into_iter()
             .map(|mut row| {
                 if let Some(kept) = old.iter().find(|o| {
@@ -536,11 +537,13 @@ impl ImportService {
                         *image = done.clone();
                     }
                 }
-                let duplicate = detect_duplicate(&session.doc_token, &row, &tasks, &records);
-                row.set_duplicate(duplicate);
                 row
             })
             .collect();
+        let duplicates = detect_duplicates(&rows, &tasks, &records);
+        for (row, duplicate) in rows.iter_mut().zip(duplicates) {
+            row.set_duplicate(duplicate);
+        }
         self.stop_downloads(id);
         self.store().replace_import_rows(id, &rows)?;
         let session = self.store().update_import_session(id, |s| {
@@ -1198,11 +1201,11 @@ impl ImportService {
         }
         let blocked: Vec<(String, &str)> = pending
             .iter()
-            .filter_map(|r| r.blocking_reason().map(|why| (r.prefix(), why)))
+            .filter_map(|r| r.blocking_reason().map(|why| (r.place(), why)))
             .collect();
-        if let Some((prefix, why)) = blocked.first() {
+        if let Some((place, why)) = blocked.first() {
             return Err(OrchestratorError::Conflict(format!(
-                "还有 {} 条问题不能导入，例如 {prefix}：{why}",
+                "还有 {} 条问题不能导入，例如 {place}：{why}",
                 blocked.len()
             )));
         }
@@ -1218,9 +1221,15 @@ impl ImportService {
             .filter(|r| r.work_item_id.as_ref().is_none_or(|w| !own.contains(w)))
             .collect();
         let ids: Vec<String> = pending.iter().map(|r| r.id.clone()).collect();
+        // Compared as a whole, as in the scan, so that rows sharing an earlier import still do.
+        let mut duplicates: HashMap<&str, _> = rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .zip(detect_duplicates(&rows, &tasks, &records))
+            .collect();
         let mut newly_duplicate = 0;
         self.store().update_import_rows(id, &ids, |row| {
-            let duplicate = detect_duplicate(&session.doc_token, row, &tasks, &records);
+            let duplicate = duplicates.remove(row.id.as_str()).flatten();
             if row.set_duplicate(duplicate) {
                 newly_duplicate += 1;
             }
@@ -1275,6 +1284,7 @@ impl ImportService {
                         doc_url: session.doc_url.clone(),
                         identity: session.identity,
                         row: status_ref,
+                        key: SheetRowKey::of(&row.content),
                     }),
                 },
             );
@@ -1371,21 +1381,20 @@ impl Drop for EnrichGuard {
     }
 }
 
-pub(crate) fn content_fingerprint(content: &ImportRowContent) -> String {
-    hex::encode(Sha256::digest(content.fingerprint_source()))
-}
-
 fn build_rows(data: &SheetData, config: &ImportSheetConfig) -> Vec<ImportRow> {
-    // The status column changes while the task is worked on, so it cannot identify the row.
-    let status = config.status_column.map(|column| {
+    let status_ref = config.status_column.map(|column| {
         let mut stable = config.clone();
         stable.filters.clear();
+        // Its text changes while the task is worked on, so it says nothing about the row.
         stable.fields.retain(|f| f.column != column);
-        let header = sheet_headers(data, config.header_row)
-            .get(column)
-            .cloned()
-            .unwrap_or_default();
-        (column, header, stable)
+        SheetStatusRef {
+            column,
+            header: sheet_headers(data, config.header_row)
+                .get(column)
+                .cloned()
+                .unwrap_or_default(),
+            config: stable,
+        }
     });
     data.rows
         .iter()
@@ -1409,17 +1418,8 @@ fn build_rows(data: &SheetData, config: &ImportSheetConfig) -> Vec<ImportRow> {
                 sheet_id: data.sheet_id.clone(),
                 sheet_name: data.sheet_name.clone(),
                 row_number: r.row,
-                fingerprint: content_fingerprint(&content),
-                status_ref: status.as_ref().and_then(|(column, header, stable)| {
-                    let content = extract_row_content(r, stable)?;
-                    Some(SheetStatusRef {
-                        column: *column,
-                        header: header.clone(),
-                        config: stable.clone(),
-                        fingerprint: content_fingerprint(&content),
-                        title: content.title,
-                    })
-                }),
+                fingerprint: hex::encode(Sha256::digest(content.fingerprint_source())),
+                status_ref: status_ref.clone(),
                 incomplete: incomplete_reasons(&content),
                 content,
                 selected: true,

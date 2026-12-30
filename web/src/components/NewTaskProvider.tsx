@@ -5,6 +5,12 @@ import { FolderGit2, Hash } from 'lucide-react';
 import { api } from '../api';
 import { formatWorkItemRef } from '../types';
 import { parseIssueRef } from '../utils/issueRef';
+import {
+  PROBLEM_TEMPLATE,
+  PROBLEM_TEMPLATE_CARET,
+  stripEmptySections,
+  stripTemplateHeadings,
+} from '../utils/problemTemplate';
 import { workItemPath } from '../utils/workItem';
 import { Modal } from './Modal';
 import { NewTaskContext } from './newTaskContext';
@@ -24,7 +30,7 @@ function readLastRepo(): string {
   }
 }
 
-const EMPTY_FORM = { text: '', issueRef: '', title: '', labels: '', body: '' };
+const EMPTY_FORM = { text: PROBLEM_TEMPLATE, issueRef: '', title: '', labels: '', body: '' };
 
 /**
  * Owns the "new task" dialog with dedicated tabs for free-form problem descriptions
@@ -51,7 +57,7 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
   });
   const repos = reposResp?.repositories ?? [];
 
-  const activeIssueSource = mode === 'issue' ? form.issueRef : form.text;
+  const activeIssueSource = mode === 'issue' ? form.issueRef : stripTemplateHeadings(form.text);
   const issue = parseIssueRef(activeIssueSource);
   const issueRepo = issue?.repo
     ? repos.find((r) => `${r.owner}/${r.name}`.toLowerCase() === issue.repo!.toLowerCase())
@@ -80,7 +86,7 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
       return api.createProblem({
         repo: repoId,
         title: form.title.trim() || undefined,
-        description: form.text.trim(),
+        description: stripEmptySections(form.text),
         labels: form.labels
           .split(/[,，]/)
           .map((s) => s.trim())
@@ -114,7 +120,7 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
     !unknownRepo &&
     !createMut.isPending &&
     !isUploading &&
-    (mode === 'issue' ? Boolean(issue) : Boolean(form.text.trim()));
+    (mode === 'issue' ? Boolean(issue) : Boolean(stripEmptySections(form.text)));
 
   const submit = () => {
     if (canSubmit) createMut.mutate();
@@ -140,8 +146,9 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
 
   const switchMode = (next: CreateMode) => {
     if (next === mode) return;
-    if (next === 'issue' && !form.issueRef.trim() && parseIssueRef(form.text)) {
-      patch({ issueRef: form.text.trim() });
+    const content = stripTemplateHeadings(form.text);
+    if (next === 'issue' && !form.issueRef.trim() && parseIssueRef(content)) {
+      patch({ issueRef: content });
     }
     setMode(next);
     if (next === 'issue') {
@@ -149,7 +156,11 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const openNewTask = useCallback(() => setOpen(true), []);
+  const openNewTask = useCallback(() => {
+    // Keep an unfinished draft, but bring the template back if the box was cleared.
+    setForm((f) => (f.text.trim() ? f : { ...f, text: PROBLEM_TEMPLATE }));
+    setOpen(true);
+  }, []);
   const context = useMemo(() => ({ openNewTask }), [openNewTask]);
 
   return (
@@ -204,6 +215,9 @@ export function NewTaskProvider({ children }: { children: ReactNode }) {
                 <ProblemDescriptionEditor
                   value={form.text}
                   onChange={handleTextChange}
+                  initialCaret={
+                    form.text === PROBLEM_TEMPLATE ? PROBLEM_TEMPLATE_CARET : undefined
+                  }
                   disabled={createMut.isPending}
                   onUploadingChange={setIsUploading}
                   onUploadError={handleUploadError}

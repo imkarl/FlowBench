@@ -49,9 +49,9 @@ pub const DEFAULT_GLOBAL_GUARDRAILS: &str = r#"# FlowBench Autonomous Stage Cont
 {% endif %}
 
 对 `blockers` 中的**每一个卡点**，你必须：
-1. 清楚说明 `context`（结合具体文件路径与行号的事实依据）与 `impact`（影响面）；
-2. 提供 **2~4 个具体、可执行的可选方案**（`options`），为**每个方案**明确列出 `pros`（优点列表）、`cons`（缺点列表）、`effort`（`low|medium|high`）和 `risk`（`low|medium|high`）；
-3. 若确实存在综合更优方案，填写 `recommended_option_id` 与简洁有力的 `recommendation_reason`；若确属纯产品偏好无客观优劣，将 `recommended_option_id` 设为 `null`。
+1. 分开写给人看的摘要与给后续阶段用的依据：`title` 与 `brief` 供不读代码的人快速决策，用大白话写清现象和要决定什么，`brief` 80 字以内，不写文件路径、函数名和字段名；`context`（结合具体文件路径与行号的事实依据）与 `impact`（影响面）写技术细节，不必为了简短而省略关键事实；
+2. 提供 **2~4 个具体、可执行的可选方案**（`options`），为**每个方案**写明 `label`（方案名，20 字以内）、`effect`（选了之后会怎样，包括主要代价，40 字以内，同样用大白话）、`description`（具体做法，供后续阶段执行）、`pros` 与 `cons`（各最多 2 条，每条一句话）、`effort`（`low|medium|high`）和 `risk`（`low|medium|high`）；
+3. 若确实存在综合更优方案，填写 `recommended_option_id` 与 `recommendation_reason`（50 字以内，不重复方案内容；`label` 中不要再写“推荐”）；若确属纯产品偏好无客观优劣，将 `recommended_option_id` 设为 `null`。
 4. 标明 `resume_target`：`current_stage_rerun`（需结合用户决策重跑当前阶段）或 `next_stage_with_decision`（当前阶段信息已齐备，拿到决策即可直接推进下一阶段）。"#;
 
 pub const DEFAULT_ANALYSIS_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
@@ -168,7 +168,7 @@ pub const DEFAULT_IMPLEMENT_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 
 {% if handoff.last_verify_failure %}
 ## 上一轮验证/审查未通过，本轮为第 {{policy.current_fix_loop}} / {{policy.max_fix_loops}} 次自动修复
-请优先逐条修复以下阻断项，不要破坏已通过的测试：
+请优先逐条修复以下阻断项，不要破坏已通过的测试{% if policy.allow_git_commit and policy.squash_commits %}；修复完成后请将改动合并回本任务原有的单个 Commit（使用 `git commit --amend` 或压缩合并），不要追加第二个提交{% endif %}：
 {{handoff.last_verify_failure}}
 {% endif %}
 
@@ -197,6 +197,11 @@ pub const DEFAULT_IMPLEMENT_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 {% else %}
    - **关联当前 Issue 编号 `#{{issue.number}}`**：例如在主题末尾附加 `(#{{issue.number}})`（如 `fix(auth): prevent concurrent token refresh race (#{{issue.number}})`），或在多行 commit 的 footer 中注明 `Refs #{{issue.number}}` / `Closes #{{issue.number}}`。
 {% endif %}
+{% if policy.squash_commits %}
+   - **单 Commit 约束（每个任务只产 1 个 Commit）**：
+     - 整个任务在当前隔离分支上最终**只保留 1 个提交**。首次实现时提交 1 个 commit；若本轮属于验证回炉修复、被打回重跑或限额接力，且当前分支相对 `{{repo.default_branch}}` 已有本任务的未推送提交，**严禁追加新的增量提交**，而应将本次改动合并到唯一的 1 个提交中（已有 1 个提交时执行 `git commit --amend`；已有多个提交时先执行 `git reset --soft $(git merge-base HEAD {{repo.default_branch}})` 再重新 `git commit`），并更新 commit message 使其准确概括整个任务的最终改动（而非仅描述本轮局部修复）。
+     - **严禁为与本任务无关的仓库既有失败测试或无关文件额外创建提交**；如发现基线既有测试失败，仅在汇报中说明原因，不要顺手改写并提交。
+{% endif %}
 {% endif %}
 
 ## 执行要求
@@ -204,7 +209,7 @@ pub const DEFAULT_IMPLEMENT_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 2. 汇报进度 `50%`：按 `file_changes` 实施清晰、最小侵入的代码改动（禁止顺手格式化无关代码）。
 3. 汇报进度 `75%`：补齐 `test_plan` 中的自动化测试用例。
 4. 汇报进度 `90%`：运行 `verification_commands` 逐项验证；如遇无法自动突破的阻断问题，完整汇报到 `blockers` 并给出可选处置方案与优缺点。
-5. 汇报进度 `100%`：{% if policy.allow_git_commit %}无卡点时严格遵循上方「Git Commit 提交规范」提交代码（禁止 push）；{% else %}保留改动在工作区暂不提交；{% endif %}输出终态 JSON。
+5. 汇报进度 `100%`：{% if policy.allow_git_commit %}无卡点时严格遵循上方「Git Commit 提交规范」提交代码{% if policy.squash_commits %}并确保相对 `{{repo.default_branch}}` 仅有 1 个提交{% endif %}（禁止 push）；{% else %}保留改动在工作区暂不提交；{% endif %}输出终态 JSON。
 
 ## 终态输出契约（JSON Schema）
 ```json
@@ -241,7 +246,7 @@ pub const DEFAULT_VERIFY_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 {% endif %}
 
 ## 执行要求
-1. 汇报进度 `20%`：执行 `git diff {{repo.default_branch}}...HEAD`（及未提交 diff），逐行审阅全部改动。{% if policy.allow_git_commit %}同时检查本分支提交记录（`git log {{repo.default_branch}}..HEAD`）的 commit 描述：{% if repo.commit_conventions %}优先对照上方 Commit 提交规范约束与仓库自身规范{% else %}优先对照仓库显式 commit 规范{% endif %}（含仓库文档、commitlint 配置或近期 `git log` 约定）；若均未定义 commit 规范，则应符合 Conventional Commits 且{% if issue.is_problem %}不写入无关的 GitHub Issue `#{{issue.number}}` 引用{% else %}关联 `#{{issue.number}}`{% endif %}（明显违背显式提交规范或默认规范下遗漏 Issue 编号可作为阻断项要求修正，一般润色建议记入 `non_blocking_notes`）。{% endif %}
+1. 汇报进度 `20%`：执行 `git diff {{repo.default_branch}}...HEAD`（及未提交 diff），逐行审阅全部改动。{% if policy.allow_git_commit %}同时检查本分支提交记录（`git log {{repo.default_branch}}..HEAD`）的 commit 描述：{% if repo.commit_conventions %}优先对照上方 Commit 提交规范约束与仓库自身规范{% else %}优先对照仓库显式 commit 规范{% endif %}（含仓库文档、commitlint 配置或近期 `git log` 约定）；若均未定义 commit 规范，则应符合 Conventional Commits 且{% if issue.is_problem %}不写入无关的 GitHub Issue `#{{issue.number}}` 引用{% else %}关联 `#{{issue.number}}`{% endif %}（明显违背显式提交规范或默认规范下遗漏 Issue 编号可作为阻断项要求修正，一般润色建议记入 `non_blocking_notes`）。{% if policy.squash_commits %}若分支存在多个提交，记入 `non_blocking_notes` 提醒合并（若同时存在其他阻断项需 `request_changes`，则一并要求回炉时压缩为单个提交；不要仅因提交数超过 1 单独打回）。{% endif %}{% endif %}
 2. 汇报进度 `55%`：独立运行项目的核心验证命令（构建、Lint、类型检查、单测/集成测试），切勿轻信实现阶段的自述结果。
 3. 汇报进度 `85%`：
    - 若存在明确的纯代码/测试缺陷且可通过回炉自动修复：填入 `blocking_issues` 并给出 `verdict: "request_changes"`；
@@ -280,6 +285,9 @@ pub const DEFAULT_INTEGRATE_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 - 集成方式: `{{integration.strategy}}`
 - 目标默认分支: `{{integration.target_branch}}` (基线: `{{integration.target_ref}}`)
 - 是否发生合并冲突: `{{integration.had_conflicts}}`
+{% if integration.squashed_commit_count > 1 %}
+- 合入前已自动压缩多笔提交: 已将本分支原有的 {{integration.squashed_commit_count}} 个提交压缩为 1 个提交（原提交摘要：{{integration.squashed_commit_subjects | join("；")}}）
+{% endif %}
 {% if integration.conflict_files %}
 - 冲突文件列表: {{integration.conflict_files | join(", ")}}
 {% endif %}
@@ -303,10 +311,11 @@ pub const DEFAULT_INTEGRATE_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 {% else %}
 1. 汇报进度 `20%`：确认当前分支已完成 `{{integration.strategy}}` 且工作区无未解决冲突或残留冲突标记。
 {% endif %}
-3. 汇报进度 `60%`：审阅集成后的完整 diff（`git diff {{integration.target_ref}}...HEAD`），确认原任务修复未丢失、上游默认分支改动未被意外回退、且无无关污染文件。
+3. 汇报进度 `60%`：审阅集成后的完整 diff（`git diff {{integration.target_ref}}...HEAD`），确认原任务修复未丢失、上游默认分支改动未被意外回退、且无无关污染文件。{% if integration.squashed_commit_count > 1 %}同时核查压缩后的单个提交描述（`git log -1`）是否完整准确地概括了整个任务的最终改动并符合仓库 Commit 规范；如有遗漏或偏差，可使用 `git commit --amend` 修订提交信息。{% endif %}
 4. 汇报进度 `85%`：在隔离 Worktree 内独立实跑项目的构建、类型检查、Lint 与测试命令（参考规划方案中的 `verification_commands` 与项目规范）。
 5. 汇报进度 `100%`：
-   - 严禁执行 `git push` 或修改 `{{workspace.worktree_path}}` 之外的主仓目录（默认分支落地由 FlowBench 在校验通过后统一执行）。
+   - 严禁执行 `git push` 或修改 `{{workspace.worktree_path}}` 之外的主仓目录（默认分支落地由 FlowBench 在校验通过后统一执行）。{% if integration.single_commit %}
+   - 若校验期间需修订提交信息或整理冲突结果，请使用 `git commit --amend` 保持本分支相对 `{{integration.target_ref}}` 仅有 **1 个提交**，不要额外追加第二个提交。{% endif %}
    - 若构建/测试失败或存在合并回归：在 `blocking_issues` 写清具体原因与修复建议，返回 `verdict: "reject"`（FlowBench 将保留在 Worktree 并弹出卡点，绝不污染默认分支）。
    - 若全部校验通过、工作区干净且已包含 `{{integration.target_ref}}`：返回 `verdict: "approve"`。
 
@@ -495,7 +504,7 @@ pub struct HandoffContext {
     pub user_decisions: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyContext {
     pub allow_code_edits: bool,
     pub allow_git_commit: bool,
@@ -505,9 +514,25 @@ pub struct PolicyContext {
     pub auto_resolve_low_risk: bool,
     #[serde(default = "crate::models::default_fix_summary_limit")]
     pub fix_summary_limit: u32,
+    #[serde(default = "crate::models::default_true")]
+    pub squash_commits: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl Default for PolicyContext {
+    fn default() -> Self {
+        Self {
+            allow_code_edits: false,
+            allow_git_commit: false,
+            max_fix_loops: 0,
+            current_fix_loop: 0,
+            auto_resolve_low_risk: false,
+            fix_summary_limit: crate::models::default_fix_summary_limit(),
+            squash_commits: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationContext {
     pub strategy: String,
     pub target_branch: String,
@@ -516,6 +541,29 @@ pub struct IntegrationContext {
     pub conflict_files: Vec<String>,
     pub git_status_summary: String,
     pub push_default_branch: bool,
+    #[serde(default)]
+    pub squashed_commit_count: usize,
+    #[serde(default)]
+    pub squashed_commit_subjects: Vec<String>,
+    #[serde(default = "crate::models::default_true")]
+    pub single_commit: bool,
+}
+
+impl Default for IntegrationContext {
+    fn default() -> Self {
+        Self {
+            strategy: String::new(),
+            target_branch: String::new(),
+            target_ref: String::new(),
+            had_conflicts: false,
+            conflict_files: Vec::new(),
+            git_status_summary: String::new(),
+            push_default_branch: false,
+            squashed_commit_count: 0,
+            squashed_commit_subjects: Vec::new(),
+            single_commit: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -636,29 +684,34 @@ pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> ser
         "type": "array",
         "items": {
             "type": "object",
-            "required": ["id", "category", "severity", "title", "context", "impact", "options"],
+            "required": ["id", "category", "severity", "title", "brief", "context", "impact", "options"],
             "properties": {
                 "id": { "type": "string" },
                 "category": { "type": "string", "enum": ["ambiguity", "architecture", "breaking_change", "missing_info", "environment", "security", "verification_failure"] },
                 "severity": { "type": "string", "enum": ["blocking", "confirmation_required"] },
-                "title": { "type": "string" },
-                "context": { "type": "string" },
-                "impact": { "type": "string" },
+                // Lengths are described rather than enforced: a decision that runs slightly long is
+                // still usable, while a schema violation would cost the whole stage output. They
+                // are repeated from the prompt so that customized templates still produce them.
+                "title": { "type": "string", "description": "要决定的问题，30 字以内" },
+                "brief": { "type": "string", "description": "给不读代码的决策者看的摘要：现象是什么、需要决定什么。大白话，80 字以内，不写文件路径、函数名和字段名" },
+                "context": { "type": "string", "description": "技术依据：结合具体文件路径与行号的事实，供后续阶段使用" },
+                "impact": { "type": "string", "description": "影响面" },
                 "resume_target": { "type": "string", "enum": ["current_stage_rerun", "next_stage_with_decision"] },
                 "recommended_option_id": { "type": ["string", "null"] },
-                "recommendation_reason": { "type": ["string", "null"] },
+                "recommendation_reason": { "type": ["string", "null"], "description": "推荐理由，50 字以内，不重复方案内容" },
                 "allow_custom_input": { "type": "boolean" },
                 "options": {
                     "type": "array",
                     "items": {
                         "type": "object",
-                        "required": ["id", "label", "description", "pros", "cons", "effort", "risk"],
+                        "required": ["id", "label", "effect", "description", "pros", "cons", "effort", "risk"],
                         "properties": {
                             "id": { "type": "string" },
-                            "label": { "type": "string" },
-                            "description": { "type": "string" },
-                            "pros": { "type": "array", "items": { "type": "string" } },
-                            "cons": { "type": "array", "items": { "type": "string" } },
+                            "label": { "type": "string", "description": "方案名，20 字以内，不写“推荐”" },
+                            "effect": { "type": "string", "description": "选了之后会怎样，包括主要代价。大白话，40 字以内，不写文件路径、函数名和字段名" },
+                            "description": { "type": "string", "description": "具体做法，供后续阶段执行" },
+                            "pros": { "type": "array", "description": "优点，最多 2 条，每条一句话", "items": { "type": "string" } },
+                            "cons": { "type": "array", "description": "缺点，最多 2 条，每条一句话", "items": { "type": "string" } },
                             "effort": { "type": "string", "enum": ["low", "medium", "high"] },
                             "risk": { "type": "string", "enum": ["low", "medium", "high"] }
                         }
@@ -1079,7 +1132,7 @@ pub fn render_auto_continue_prompt(
     };
 
     let commit_rule = if needs_git_commit {
-        "3. 完成验证后，先确认 `git status` 中没有无关文件污染（如有脚本顺带改动的无关文件请先还原），再按本阶段「Git Commit 提交规范」完成本地 `git commit`（严禁 `git push`）。"
+        "3. 完成验证后，先确认 `git status` 中没有无关文件污染（如有脚本顺带改动的无关文件请先还原），再按本阶段「Git Commit 提交规范」完成本地提交（若分支已有本任务的未推送提交，请用 `git commit --amend` 或压缩合并保持整个任务仅有 1 个 Commit；严禁 `git push`）。"
     } else {
         "3. 确认工作区状态符合本阶段要求（严禁 `git push`）。"
     };
@@ -1224,7 +1277,7 @@ pub fn render_rate_limit_handoff_section(
     out.push_str("\n## 接力执行要求\n");
     out.push_str("1. **先读交接记录再动手**：优先读取上方 `.flowbench/runs/.../handoff_transcript.md`（并结合 `git status` / `git diff`）了解前序 Agent 已经定位到的根因、已修改的文件和已验证的结论。\n");
     if matches!(stage, StageKind::Implement | StageKind::Integrate) {
-        out.push_str("2. **不要推倒重来**：保留前序 Agent 已正确完成的代码修改与测试，核查并补全中途截断的半成品改动，完成剩余实现、构建与验证（如配置允许提交，再统一完成本地 `git commit`）。\n");
+        out.push_str("2. **不要推倒重来**：保留前序 Agent 已正确完成的代码修改与测试，核查并补全中途截断的半成品改动，完成剩余实现、构建与验证（如配置允许提交，再统一完成本地提交；若分支已有本任务的未推送提交，请合并/amend 为唯一的 1 个 Commit，不要叠加多条提交）。\n");
     } else {
         out.push_str("2. **复用已有发现**：在前序 Agent 已核查的代码证据基础上直接补齐尚未核实的部分，避免重复无效检索。\n");
     }

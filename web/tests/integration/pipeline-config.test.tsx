@@ -559,6 +559,7 @@ describe('PipelineConfigPage', () => {
     const autoModeSelect = screen.getByLabelText('自动合入默认分支');
     expect(autoModeSelect).toHaveValue('manual');
     expect(screen.queryByLabelText('自动合入后推送到远端')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('合入前压缩为单个提交')).toBeChecked();
     expect(screen.getByLabelText('合入后清理')).toBeChecked();
 
     await user.selectOptions(autoModeSelect, 'rebase');
@@ -578,6 +579,7 @@ describe('PipelineConfigPage', () => {
       auto_mode: 'rebase',
       auto_push_default_branch: true,
       auto_cleanup_after_merge: true,
+      squash_commits: true,
     });
     unmount();
 
@@ -595,6 +597,8 @@ describe('PipelineConfigPage', () => {
       </QueryClientProvider>,
     );
 
+    const squashCb = await screen.findByLabelText('合入前压缩为单个提交');
+    expect(squashCb).toBeChecked();
     const pushCb = await screen.findByLabelText('合入后推送到 origin/develop');
     expect(pushCb).not.toBeChecked();
     expect(screen.getByLabelText('合入方式')).toHaveValue('rebase');
@@ -605,8 +609,11 @@ describe('PipelineConfigPage', () => {
     });
     expect(deliveredBodies[0].action).toBe('rebase_to_default');
     expect(deliveredBodies[0].push_default_branch).toBe(false);
+    expect(deliveredBodies[0].squash_commits).toBe(true);
 
-    // Toggle push=true, and trigger Merge
+    // Toggle squash=false & push=true, and trigger Merge
+    await user.click(squashCb);
+    expect(squashCb).not.toBeChecked();
     const pushCb2 = await screen.findByLabelText('合入后推送到 origin/develop');
     await user.click(pushCb2);
     expect(pushCb2).toBeChecked();
@@ -618,6 +625,7 @@ describe('PipelineConfigPage', () => {
     });
     expect(deliveredBodies[1].action).toBe('merge_to_default');
     expect(deliveredBodies[1].push_default_branch).toBe(true);
+    expect(deliveredBodies[1].squash_commits).toBe(false);
 
     vi.unstubAllGlobals();
   });

@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { Clock, LoaderCircle, RotateCcw, Square } from 'lucide-react';
 import type { EnrichReview, ImportRow, ImportRowFields } from '../../types';
-import { needsReview } from '../../utils/imports';
+import { needsReview, rowPlace } from '../../utils/imports';
 import { formatResetTime } from '../../utils/pipeline';
 import { Clamp } from '../Clamp';
 import { Field } from '../ui';
-import { Choice, RowBody, RowList, RowPrefix, RowTitle, type StepProps } from './shared';
+import { Choice, RowBody, RowList, RowPlace, RowTitle, type StepProps } from './shared';
 
 const FIELDS: Array<{ id: keyof ImportRowFields; label: string; rows: number }> = [
   { id: 'title', label: '标题', rows: 1 },
@@ -127,7 +127,7 @@ function ReviewRow({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <RowPrefix row={row} className="flex-1 basis-40 text-xs" />
+        <RowPlace row={row} className="flex-1 basis-40 text-xs" />
         <div className="flex flex-wrap items-center gap-2">
           {!active && (
             <button
@@ -141,7 +141,7 @@ function ReviewRow({
             </button>
           )}
           <Choice
-            label={`审核 ${row.prefix}`}
+            label={`审核 ${rowPlace(row)}`}
             value={edited ? 'pending' : review}
             options={options}
             disabled={active || pending}
@@ -153,7 +153,7 @@ function ReviewRow({
       <div className="grid gap-3 md:grid-cols-2">
         <div className="fb-inset min-w-0 space-y-2 p-3">
           <p className="text-xs text-faint">{review === 'accepted' ? '将导入的内容' : '表格原文'}</p>
-          <RowTitle row={row} showPrefix={false} />
+          <RowTitle row={row} showPlace={false} />
           <RowBody row={row} maxHeight={360} />
         </div>
         <div className="fb-inset min-w-0 space-y-3 p-3">
@@ -190,7 +190,7 @@ function ReviewRow({
               {FIELDS.map((f) => (
                 <Field key={f.id} label={f.label}>
                   <textarea
-                    aria-label={`${row.prefix} ${f.label}`}
+                    aria-label={`${rowPlace(row)} ${f.label}`}
                     rows={f.rows}
                     disabled={pending}
                     value={fields[f.id]}

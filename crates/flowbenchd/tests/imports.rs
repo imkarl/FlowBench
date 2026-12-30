@@ -235,7 +235,7 @@ async fn imports_rows_with_images_and_flags_them_as_duplicates_next_time() {
         .store
         .get_work_item(done["created_ids"][0].as_str().unwrap())
         .unwrap();
-    assert_eq!(item.title, "【验收-v1-L3】断网后点击重试，列表一直为空");
+    assert_eq!(item.title, "【问题记录】断网后点击重试，列表一直为空");
     assert_eq!(item.html_url, URL);
     assert_eq!(item.status, WorkItemStatus::PausedByUser);
     assert!(item.body.contains("](/api/v1/uploads/"), "{}", item.body);
@@ -247,7 +247,7 @@ async fn imports_rows_with_images_and_flags_them_as_duplicates_next_time() {
     for (index, number) in [(0, 3), (1, 4)] {
         let row = &again["rows"][index];
         assert_eq!(row["row_number"], number);
-        assert_eq!(row["duplicate"]["kind"], "same_prefix");
+        assert_eq!(row["duplicate"]["kind"], "imported");
         assert_eq!(row["duplicate_action"], "skip");
         assert_eq!(row["skipped"], true);
     }
@@ -335,7 +335,7 @@ async fn agent_results_need_review_and_never_touch_the_repository() {
         .store
         .get_work_item(done["created_ids"][0].as_str().unwrap())
         .unwrap();
-    assert_eq!(item.title, "【验收-v1-L4】设置页封面在断网后不显示");
+    assert_eq!(item.title, "【问题记录】设置页封面在断网后不显示");
     assert!(item.body.contains("封面空白，刷新无效"));
     assert!(item.body.contains("由 Agent 推断"));
 
@@ -625,17 +625,21 @@ printf '%s\n' '{{"event":"result","result":{{"conversation_id":"c3","status":"SU
     assert_eq!(cds["cooldowns"].as_array().unwrap().len(), 2);
 }
 
-/// Whole-sheet response with a status column F. Rows are (number, title, status).
+/// Whole-sheet response with a status column F. Rows are (number, problem, status); the steps and
+/// expected result follow the problem after `|`, or are those of the imported row.
 fn status_sheet(revision: i64, header: &str, rows: &[(u32, &str, &str)]) -> String {
     let mut numbers = vec![1];
     let mut cells = vec![json!([
         {"value": "问题描述"}, {"value": "复现步骤"}, {}, {"value": "期望表现"}, {"value": "指派给"}, {"value": header}
     ])];
-    for (number, title, status) in rows {
+    for (number, texts, status) in rows {
         numbers.push(*number);
-        cells.push(
-            json!([{"value": title}, {"value": "步骤"}, {}, {"value": "期望"}, {}, {"value": status}]),
-        );
+        let texts: Vec<&str> = texts.split('|').collect();
+        cells.push(json!([
+            {"value": texts[0]}, {"value": texts.get(1).unwrap_or(&"步骤")}, {},
+            {"value": texts.get(2).unwrap_or(&"期望")}, {},
+            {"at": format!("F{number}:F{number}"), "value": status}
+        ]));
     }
     json!({"ok": true, "data": {"has_more": false, "revision": revision, "ranges": [{
         "col_indices": ["A", "B", "C", "D", "E", "F"], "row_indices": numbers, "cells": cells
@@ -773,8 +777,16 @@ async fn unexpected_values_and_rows_are_left_alone() {
     }
     env.show_sheet("优先级", &[(3, TITLE, "待认领")]);
     outcome("表头已从「状态」变为「优先级」", "skipped").await;
-    env.show_sheet("状态", &[(3, "完全不同的另一个问题", "待认领")]);
-    outcome("找不到唯一对应的行", "skipped").await;
+    env.show_sheet("状态", &[(3, "完全不同的另一个问题|步骤|其他期望", "待认领")]);
+    outcome("没有问题描述与导入时一致的行", "skipped").await;
+    // The original row number does not settle a conflict.
+    env.show_sheet(
+        "状态",
+        &[(3, "断网后点击重试，列表一直为空|a", "待认领"), (5, "断网后点击重试，列表一直为空|b", "待认领")],
+    );
+    outcome("第 3、5 行的问题描述都与导入时一致", "skipped").await;
+    env.show_sheet("状态", &[(4, "甲", "待认领"), (6, "乙", "待认领")]);
+    outcome("第 4、6 行的复现步骤和期望表现都与导入时一致", "skipped").await;
 
     env.show_sheet("状态", &[(3, TITLE, "待认领")]);
     env.fake.set(
@@ -790,17 +802,66 @@ async fn unexpected_values_and_rows_are_left_alone() {
 }
 
 #[tokio::test]
-async fn a_moved_row_is_updated_where_it_is_now() {
+async fn a_moved_or_edited_row_is_updated_where_it_is_now() {
+    for (rows, note) in [
+        (
+            // The complete match wins over the row now standing at the old number.
+            [(3, "断网后点击重试，列表一直为空|别的步骤", "待认领"), (4, TITLE, "验收未通过")],
+            "F4（导入时在第 3 行）",
+        ),
+        (
+            [(3, "新问题|x|y", "待认领"), (4, "断网后点击重试，列表一直为空|补充后的步骤", "验收未通过")],
+            "F4（导入时在第 3 行；按问题描述匹配，复现步骤或期望表现有改动）",
+        ),
+        (
+            [(3, "新问题|x|y", "待认领"), (4, "改写后的问题描述", "验收未通过")],
+            "F4（导入时在第 3 行；按复现步骤和期望表现匹配，问题描述有改动）",
+        ),
+    ] {
+        let env = setup().await;
+        let item = env.import_with_status(json!(5)).await;
+        env.show_sheet("状态", &rows);
+        env.enter(&item, WorkItemStatus::Preparing).await;
+        let writes = env.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].contains("--range F4:F4 --find 验收未通过 --replacement 开发中"));
+        let result = env.sheet_status(&item).await["result"].clone();
+        assert_eq!(result["outcome"], "updated", "{result}");
+        assert_eq!(
+            result["message"],
+            format!("{note}：「验收未通过」→「开发中」")
+        );
+    }
+}
+
+#[tokio::test]
+async fn rows_shifting_during_the_write_are_noticed() {
     let env = setup().await;
     let item = env.import_with_status(json!(5)).await;
-    env.show_sheet(
-        "状态",
-        &[(3, "后来插入的一个问题", "待认领"), (4, TITLE, "验收未通过")],
+    // A row is inserted right before the write, so the new row receives the value.
+    env.fake.set(
+        "cells-after-replace",
+        &status_sheet(12, "状态", &[(3, "新问题|x|y", "开发中"), (4, TITLE, "待认领")]),
     );
     env.enter(&item, WorkItemStatus::Preparing).await;
-    let writes = env.writes();
-    assert_eq!(writes.len(), 1, "{writes:?}");
-    assert!(writes[0].contains("--range F4:F4 --find 验收未通过 --replacement 开发中"));
+    let status = env.sheet_status(&item).await;
+    assert_eq!(status["result"]["outcome"], "failed", "{status}");
+    assert_eq!(status["pending"], false, "a person has to look first");
+    let message = status["result"]["message"].as_str().unwrap();
+    assert!(message.contains("可能改错了行：F3 现在是「开发中」"), "{message}");
+    assert!(message.contains("现在在第 4 行"), "{message}");
+    assert_eq!(env.writes().len(), 1);
+
+    // A row inserted right after the write moves the changed row along.
+    let env = setup().await;
+    let item = env.import_with_status(json!(5)).await;
+    env.fake.set(
+        "cells-after-replace",
+        &status_sheet(12, "状态", &[(3, "新问题|x|y", "待认领"), (4, TITLE, "开发中")]),
+    );
+    env.enter(&item, WorkItemStatus::Preparing).await;
+    let status = env.sheet_status(&item).await;
+    assert_eq!(status["result"]["outcome"], "updated", "{status}");
 }
 
 #[tokio::test]
@@ -837,4 +898,63 @@ async fn without_a_status_column_the_sheet_is_never_touched() {
     env.enter(&item, WorkItemStatus::Completed).await;
     assert_eq!(env.fake.calls().len(), before);
     assert_eq!(env.sheet_status(&item).await, Value::Null);
+}
+
+#[tokio::test]
+async fn moved_and_edited_rows_are_compared_by_content() {
+    let env = setup().await;
+    env.import_with_status(Value::Null).await;
+
+    // The imported row moved down, a new problem took its place, and two rows were derived from it.
+    env.show_sheet(
+        "状态",
+        &[
+            (3, "全新的问题，和之前导入的无关|别的步骤|别的期望", ""),
+            (4, TITLE, "待认领"),
+            (5, &format!("{TITLE}|新步骤"), ""),
+            (6, &format!("{TITLE}|另一个新步骤"), ""),
+        ],
+    );
+    let created = env
+        .ok(
+            Method::POST,
+            "/imports",
+            json!({"url": URL, "repo": env.repo_id}),
+        )
+        .await;
+    let id = created["session"]["id"].as_str().unwrap();
+    let preview = env
+        .ok(
+            Method::GET,
+            &format!("/imports/{id}/sheets/s1"),
+            Value::Null,
+        )
+        .await;
+    env.ok(
+        Method::PUT,
+        &format!("/imports/{id}/config"),
+        json!({"configs": [preview["suggested"]], "start_mode": "paused"}),
+    )
+    .await;
+    let detail = env
+        .ok(Method::POST, &format!("/imports/{id}/scan"), Value::Null)
+        .await;
+    let rows = detail["rows"].as_array().unwrap();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r["duplicate"]["kind"].as_str(), r["skipped"] == true))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (None, false),
+            (Some("imported"), true),
+            (Some("same_problem"), true),
+            (Some("same_problem"), false),
+        ]
+    );
+    // Checking again before the import comes to the same result.
+    let (status, done) = env.commit(id).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["created_ids"].as_array().unwrap().len(), 2);
 }

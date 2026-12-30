@@ -167,12 +167,9 @@ fn filters_combine_or_within_a_column_and_and_across_columns() {
 }
 
 #[test]
-fn prefix_survives_dashes_and_full_width_brackets() {
-    let prefix = import_title_prefix("验收-v1（2020.01.01）-废弃", 23);
-    assert_eq!(prefix, "【验收-v1（2020.01.01）-废弃-L23】");
-    assert_eq!(strip_import_prefix(&format!("{prefix}标题")), "标题");
-    assert_eq!(strip_import_prefix("【社区】标题"), "【社区】标题");
-    assert_eq!(strip_import_prefix("【社区-Lx】标题"), "【社区-Lx】标题");
+fn titles_are_prefixed_with_the_document_name() {
+    assert_eq!(import_title_prefix(" 验收\n记录 "), "【验收 记录】");
+    assert_eq!(import_title_prefix(" "), "【在线表格】");
 }
 
 #[test]
@@ -216,51 +213,188 @@ fn completeness_checks_title_length_and_missing_details() {
     assert!(incomplete_reasons(&bare).is_empty());
 }
 
-#[test]
-fn detects_the_three_kinds_of_duplicates() {
-    let row = import_row(&sheet(), 3);
-    let record = |work_item_id: Option<&str>| ImportRecord {
-        doc_token: "doc".into(),
-        sheet_id: "s1".into(),
-        prefix: "【验收-v1（2020.01.01）-L2】".into(),
+fn text_row(number: u32, problem: &str, steps: &str, expected: &str) -> ImportRow {
+    let mut data = sheet();
+    data.rows[1].row = number;
+    for (column, text) in [(0, problem), (1, steps), (3, expected)] {
+        data.rows[1].cells[column] = cell(text);
+    }
+    import_row(&data, number)
+}
+
+fn record(row: &ImportRow, work_item_id: Option<&str>) -> ImportRecord {
+    ImportRecord {
         fingerprint: row.fingerprint.clone(),
+        key: SheetRowKey::of(&row.content),
         work_item_id: work_item_id.map(str::to_string),
-    };
-    assert_eq!(detect_duplicate("doc", &row, &[], &[]), None);
+    }
+}
 
-    let moved = task("t1", "【验收-v1（2020.01.01）-L3】别的问题");
-    let dup = detect_duplicate("doc", &row, &[moved], &[]).unwrap();
-    assert_eq!(dup.kind, DuplicateKind::SamePrefix);
-    assert!(dup.title_differs);
+/// Kind, default action, and matching tasks of every row.
+fn outcomes(
+    rows: &[ImportRow],
+    tasks: &[DuplicateTask],
+    records: &[ImportRecord],
+) -> Vec<Option<(DuplicateKind, DuplicateAction, Vec<String>)>> {
+    detect_duplicates(rows, tasks, records)
+        .into_iter()
+        .map(|d| {
+            d.map(|d| {
+                let ids = d.tasks.into_iter().map(|t| t.id).collect();
+                (d.kind, d.default_action, ids)
+            })
+        })
+        .collect()
+}
 
-    // The task was reworded, but it came from this very row.
-    let reworded = task("t6", "【验收-v1（2020.01.01）-L3】补全后的标题");
-    let dup = detect_duplicate("doc", &row, &[reworded], &[record(Some("t6"))]).unwrap();
-    assert_eq!(dup.kind, DuplicateKind::SamePrefix);
-    assert!(!dup.title_differs);
+#[test]
+fn duplicates_are_recognised_by_content_wherever_the_row_is() {
+    use DuplicateAction::*;
+    use DuplicateKind::*;
+    let old = text_row(3, "列表为空", "断网", "恢复");
+    let tasks = [task("t1", "补全后的标题")];
+    let records = [record(&old, Some("t1"))];
+    let check = |row: ImportRow| outcomes(&[row], &tasks, &records).remove(0);
+    let hit = |kind, action| Some((kind, action, vec!["t1".to_string()]));
 
-    // L3 must not match L30.
-    let other_line = task("t2", "【验收-v1（2020.01.01）-L30】别的问题");
-    assert_eq!(detect_duplicate("doc", &row, &[other_line], &[]), None);
+    // Row 3 now holds another problem.
+    assert_eq!(check(text_row(3, "闪退", "点击", "正常")), None);
+    assert_eq!(
+        check(text_row(9, "列表为空", "断网", "恢复")),
+        hit(Imported, Skip)
+    );
+    let mut new_image = text_row(9, "列表 为空", "断网\n", "恢复");
+    new_image.fingerprint = "other".into();
+    assert_eq!(check(new_image), hit(Imported, Skip));
+    assert_eq!(
+        check(text_row(3, "列表为空", "断网两次", "恢复")),
+        hit(SameProblem, Import)
+    );
+    assert_eq!(
+        check(text_row(3, "列表空白", "断网", "恢复")),
+        hit(SameDetails, Import)
+    );
+    // The expected result alone says nothing.
+    assert_eq!(check(text_row(3, "列表空白", "", "恢复")), None);
 
-    let old_title = task("t3", "断网后重试仍然失败，列表一直为空");
-    let dup = detect_duplicate("doc", &row, &[old_title], &[]).unwrap();
-    assert_eq!(dup.kind, DuplicateKind::Similar);
+    // Records from before the texts were kept only have the fingerprint.
+    let bare = [ImportRecord {
+        key: SheetRowKey::default(),
+        ..record(&old, Some("t1"))
+    }];
+    assert_eq!(
+        outcomes(&[text_row(9, "列表为空", "断网", "恢复")], &tasks, &bare),
+        [hit(Imported, Skip)]
+    );
+    assert_eq!(
+        outcomes(&[text_row(9, "列表为空", "", "")], &tasks, &bare),
+        [None]
+    );
 
-    let renamed = task("t4", "已改名");
-    let dup = detect_duplicate("doc", &row, &[renamed], &[record(Some("t4"))]).unwrap();
-    assert_eq!(dup.kind, DuplicateKind::Similar);
+    // The task is gone.
+    assert_eq!(
+        outcomes(&[old.clone()], &[], &[record(&old, None)]),
+        [Some((ImportedThenDeleted, Pending, vec![]))]
+    );
+}
 
-    let dup = detect_duplicate("doc", &row, &[], &[record(None)]).unwrap();
-    assert_eq!(dup.kind, DuplicateKind::ImportedThenDeleted);
-    assert_eq!(detect_duplicate("other", &row, &[], &[record(None)]), None);
+#[test]
+fn the_same_content_outweighs_other_earlier_imports() {
+    let row = text_row(3, "列表为空", "断网", "恢复");
+    let steps_differ = text_row(4, "列表为空", "刷新", "恢复");
+    let problem_differs = text_row(5, "闪退", "断网", "恢复");
+    let tasks = [task("t1", "a"), task("t2", "b"), task("t3", "c")];
+    let partial = [
+        record(&problem_differs, Some("t2")),
+        record(&steps_differ, Some("t1")),
+    ];
+    assert_eq!(
+        outcomes(&[row.clone()], &tasks, &partial),
+        [Some((
+            DuplicateKind::SameProblem,
+            DuplicateAction::Import,
+            vec!["t1".into(), "t2".into()]
+        ))]
+    );
+    let mut all = partial.to_vec();
+    all.push(record(&row, Some("t3")));
+    assert_eq!(
+        outcomes(&[row], &tasks, &all),
+        [Some((
+            DuplicateKind::Imported,
+            DuplicateAction::Skip,
+            vec!["t3".into()]
+        ))]
+    );
+}
 
+#[test]
+fn of_rows_sharing_an_earlier_import_only_the_last_is_imported_by_default() {
+    let old = text_row(3, "列表为空", "断网", "恢复");
+    let tasks = [task("t1", "a")];
+    let records = [record(&old, Some("t1"))];
+    let rows = [
+        text_row(4, "列表为空", "刷新", "恢复"),
+        text_row(5, "闪退", "点击", "正常"),
+        text_row(6, "列表空白", "断网", "恢复"),
+    ];
+    let found = detect_duplicates(&rows, &tasks, &records);
+    let first = found[0].as_ref().unwrap();
+    assert_eq!(first.default_action, DuplicateAction::Skip);
+    assert_eq!(first.other_rows, ["验收-v1（2020.01.01） 第 6 行"]);
+    assert_eq!(found[1], None);
+    let last = found[2].as_ref().unwrap();
+    assert_eq!(last.default_action, DuplicateAction::Import);
+    assert_eq!(last.other_rows, ["验收-v1（2020.01.01） 第 4 行"]);
+
+    // The row that was imported is known, so it does not compete with the changed ones.
+    let rows = [text_row(4, "列表为空", "刷新", "恢复"), old];
+    let found = detect_duplicates(&rows, &tasks, &records);
+    let changed = found[0].as_ref().unwrap();
+    assert_eq!(changed.default_action, DuplicateAction::Import);
+    assert!(changed.other_rows.is_empty());
+    assert_eq!(found[1].as_ref().unwrap().kind, DuplicateKind::Imported);
+}
+
+#[test]
+fn titles_of_other_tasks_are_compared_without_their_source() {
+    let row = import_row(&sheet(), 3);
+    let title = "断网后重试仍然失败，列表一直为空";
+    for same in [
+        title.to_string(),
+        format!("【记录】{title}"),
+        format!("【记录【A】】{title}"),
+        format!("【验收-v1（2020.01.01）-L30】{title}"),
+    ] {
+        assert_eq!(
+            outcomes(&[row.clone()], &[task("t1", &same)], &[]),
+            [Some((
+                DuplicateKind::Similar,
+                DuplicateAction::Pending,
+                vec!["t1".into()]
+            ))],
+            "{same}"
+        );
+    }
+    for other in [
+        format!("手机上{title}"),
+        "【验收-v1（2020.01.01）-L3】别的问题".into(),
+    ] {
+        let found = outcomes(&[row.clone()], &[task("t1", &other)], &[]);
+        assert_eq!(found, [None], "{other}");
+    }
     // Short generic titles are not compared.
     let generic = import_row(&sheet(), 4);
-    assert_eq!(
-        detect_duplicate("doc", &generic, &[task("t5", "设置页")], &[]),
-        None
-    );
+    assert_eq!(outcomes(&[generic], &[task("t1", "设置页")], &[]), [None]);
+}
+
+#[test]
+fn unfinished_imports_from_before_content_matching_still_load() {
+    let old: DuplicateInfo = serde_json::from_value(serde_json::json!({
+        "kind": "same_prefix", "tasks": [], "title_differs": true,
+    }))
+    .unwrap();
+    assert_eq!(old.kind, DuplicateKind::Imported);
 }
 
 #[test]
@@ -275,7 +409,8 @@ fn rows_block_until_every_question_is_answered() {
     let similar = DuplicateInfo {
         kind: DuplicateKind::Similar,
         tasks: vec![task("t1", "x")],
-        title_differs: false,
+        other_rows: vec![],
+        default_action: DuplicateAction::Pending,
     };
     assert!(row.set_duplicate(Some(similar.clone())));
     assert_eq!(row.blocking_reason(), Some("尚未选择如何处理重复"));
@@ -287,25 +422,23 @@ fn rows_block_until_every_question_is_answered() {
     assert_eq!(row.blocking_reason(), None);
 
     assert!(row.set_duplicate(Some(DuplicateInfo {
-        kind: DuplicateKind::SamePrefix,
+        kind: DuplicateKind::Imported,
         tasks: vec![task("t2", "y")],
-        title_differs: false,
+        other_rows: vec![],
+        default_action: DuplicateAction::Skip,
     })));
-    assert!(row.is_skipped(), "same prefix is skipped by default");
+    assert!(row.is_skipped(), "the default action applies");
 }
 
 #[test]
 fn builds_task_with_prefix_sections_image_and_source_link() {
     let (title, body) = build_import_task(&import_row(&sheet(), 3), &source());
-    assert_eq!(
-        title,
-        "【验收-v1（2020.01.01）-L3】断网后重试仍然失败，列表一直为空"
-    );
+    assert_eq!(title, "【记录[A]】断网后重试仍然失败，列表一直为空");
     assert_eq!(
         body,
         "## 问题描述\n\n断网后重试仍然失败，列表一直为空\n\n## 复现步骤\n\n1. 断网\n2. 重试\n\n\
          ## 截图或录屏\n\n![a.png](/api/v1/uploads/x_a.png)\n\n## 期望表现\n\n恢复\n\n---\n\n\
-         来源：[记录 A  / 验收-v1（2020.01.01） / 第 3 行](https://x.feishu.cn/wiki/T?sheet=s1)"
+         来源：[记录 A  / 验收-v1（2020.01.01） / 导入时第 3 行](https://x.feishu.cn/wiki/T?sheet=s1)"
     );
 }
 
@@ -332,7 +465,7 @@ fn accepted_enrichment_replaces_text_and_lists_inferred_content() {
 
     row.enrichment.review = EnrichReview::Accepted;
     let (title, body) = build_import_task(&row, &source());
-    assert!(title.ends_with("-L4】设置页图标样式不统一"));
+    assert!(title.ends_with("】设置页图标样式不统一"));
     assert!(body.contains("## 期望表现\n\n换成实心"));
     assert!(!body.contains("## 复现步骤"));
     assert!(body.contains("由 Agent 推断") && body.contains("- 页面是设置页"));
@@ -390,38 +523,90 @@ fn only_known_status_values_may_be_replaced() {
 }
 
 #[test]
-fn the_status_row_is_found_by_content_not_by_number() {
-    let row = |row: u32, title: &str, steps: &str| SheetRow {
-        row,
-        cells: vec![cell(title), cell(steps)],
+fn the_status_row_is_matched_by_text_from_strong_to_weak() {
+    use StatusRowRule::*;
+    let key = |problem: &str, steps: &str, expected: &str| SheetRowKey {
+        problem: problem.into(),
+        steps: steps.into(),
+        expected: expected.into(),
     };
-    let with = |rows: Vec<SheetRow>| SheetData { rows, ..sheet() };
-    let config = ImportSheetConfig {
-        status_column: Some(5),
-        ..suggest_sheet_config(&sheet(), 1)
+    let imported = key("列表为空", "1. 断网\n2. 重试", "恢复列表");
+    let find = |rows: &[(u32, SheetRowKey)]| match_status_row(rows, &imported);
+    let found = |row, rule| StatusRowMatch::Found { row, rule };
+    let conflict = |rule, rows: &[u32]| StatusRowMatch::Conflict {
+        rule,
+        rows: rows.to_vec(),
     };
-    let print = |c: &ImportRowContent| c.fingerprint_source();
-    let content = extract_row_content(&row(3, "列表为空", "断网"), &config).unwrap();
-    let expected = SheetStatusRef {
-        column: 5,
-        header: "状态".into(),
-        fingerprint: print(&content),
-        title: content.title.clone(),
-        config,
-    };
-    let find = |rows| locate_status_row(&with(rows), &expected, 3, print);
+    let same = || key("列表为空", "1. 断网 2. 重试 ", "恢复列表");
+    let problem = |steps: &str| key("列表为空", steps, "其他");
+    let details = |problem: &str| key(problem, "1. 断网\n2. 重试", "恢复列表");
 
-    assert_eq!(find(vec![row(3, "列表为空", "断网")]), Some(3));
-    let moved = vec![row(3, "新插入的问题", "x"), row(4, "列表为空", "断网")];
-    assert_eq!(find(moved), Some(4));
-    let edited = vec![row(3, "列表为空", "断网后重试")];
-    assert_eq!(find(edited), Some(3), "a unique title is enough");
+    // A complete match wins over any number of partial ones, wherever the row is now.
+    assert_eq!(
+        find(&[
+            (3, problem("a")),
+            (4, details("b")),
+            (9, same()),
+            (10, problem("c"))
+        ]),
+        found(9, AllTexts)
+    );
+    assert_eq!(
+        find(&[(3, same()), (4, same())]),
+        conflict(AllTexts, &[3, 4])
+    );
 
-    let twice = vec![row(4, "列表为空", "断网"), row(5, "列表为空", "断网")];
-    assert_eq!(find(twice), None, "ambiguous content");
-    let titles = vec![row(3, "列表为空", "a"), row(4, "列表为空", "b")];
-    assert_eq!(find(titles), None, "ambiguous title");
-    assert_eq!(find(vec![row(3, "另一个问题", "断网")]), None);
+    // Then the problem, and only without any such row the steps with the expected result.
+    assert_eq!(
+        find(&[(3, details("a")), (4, problem("b"))]),
+        found(4, Problem)
+    );
+    assert_eq!(
+        find(&[(3, problem("a")), (4, problem("b")), (5, details("c"))]),
+        conflict(Problem, &[3, 4]),
+        "a conflict is not settled by a weaker rule"
+    );
+    assert_eq!(find(&[(7, details("改写过"))]), found(7, StepsAndExpected));
+    assert_eq!(
+        find(&[(7, details("a")), (8, details("b"))]),
+        conflict(StepsAndExpected, &[7, 8])
+    );
+
+    // Steps or expected result alone are not enough.
+    let half = [
+        (3, key("a", "1. 断网\n2. 重试", "")),
+        (4, key("b", "", "恢复列表")),
+    ];
+    assert_eq!(find(&half), StatusRowMatch::NotFound);
+    let vague = key("", "", "恢复列表");
+    assert_eq!(
+        match_status_row(&[(3, vague.clone())], &vague),
+        StatusRowMatch::NotIdentifiable
+    );
+    let short = key("列表为空", "", "恢复列表");
+    assert_eq!(
+        match_status_row(&[(3, key("改写过", "", "恢复列表"))], &short),
+        StatusRowMatch::NotFound
+    );
+}
+
+#[test]
+fn row_texts_come_from_the_configured_columns() {
+    let config = suggest_sheet_config(&sheet(), 1);
+    let rows = sheet_row_keys(&sheet(), &config);
+    assert_eq!(rows[0].0, 3, "the header is not a row");
+    assert_eq!(rows[0].1.problem, "断网后重试仍然失败，列表一直为空");
+    assert_eq!(rows[0].1.steps, "1. 断网\n2. 重试");
+    assert_eq!(rows[0].1.expected, "恢复");
+
+    let only_title = ImportSheetConfig {
+        fields: vec![],
+        ..config
+    };
+    assert_eq!(
+        sheet_row_keys(&sheet(), &only_title)[0].1.problem,
+        "断网后重试仍然失败，列表一直为空"
+    );
 }
 
 #[test]

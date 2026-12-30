@@ -20,12 +20,14 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
         category: BlockerCategory::Architecture,
         severity: BlockerSeverity::Blocking,
         title: "Retry policy timeout bound".to_string(),
+        brief: String::new(),
         context: "src/retry.rs:88 keeps 30s ceiling".to_string(),
         impact: "Caller SLA".to_string(),
         resume_target: ResumeTarget::NextStageWithDecision,
         options: vec![BlockerOption {
             id: "opt-a".to_string(),
             label: "Option A: keep 30s bound".to_string(),
+            effect: String::new(),
             description: "Exponential backoff inside 30s".to_string(),
             pros: vec!["Backwards compatible".to_string()],
             cons: vec!["Fails past 30s".to_string()],
@@ -88,6 +90,7 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
             current_fix_loop: 0,
             auto_resolve_low_risk: false,
             fix_summary_limit: 100,
+            squash_commits: true,
         },
         integration: IntegrationContext {
             strategy: "rebase".to_string(),
@@ -97,6 +100,13 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
             conflict_files: vec!["src/retry.rs".to_string()],
             git_status_summary: "UU src/retry.rs".to_string(),
             push_default_branch: false,
+            squashed_commit_count: 3,
+            squashed_commit_subjects: vec![
+                "feat: add retry".to_string(),
+                "fix: handle 429".to_string(),
+                "test: cover backoff".to_string(),
+            ],
+            single_commit: true,
         },
     };
 
@@ -113,6 +123,9 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
         render_stage_prompt(&templates, StageKind::Integrate, None, &ctx).unwrap();
     assert!(integrate_rendered.contains("src/retry.rs"));
     assert!(integrate_rendered.contains("git rebase --continue"));
+    assert!(integrate_rendered.contains("已将本分支原有的 3 个提交压缩为 1 个提交"));
+    assert!(integrate_rendered.contains("feat: add retry；fix: handle 429；test: cover backoff"));
+    assert!(integrate_rendered.contains("git commit --amend"));
 
     // Legacy PromptTemplates JSON without `integrate` deserializes with default template
     let mut tmpl_val = serde_json::to_value(&templates).unwrap();
@@ -173,12 +186,14 @@ fn filters_synthetic_runtime_and_gate_blockers_without_custom_notes() {
         category: BlockerCategory::Environment,
         severity: BlockerSeverity::Blocking,
         title: "Triage & Analysis 阶段执行异常".to_string(),
+        brief: String::new(),
         context: context.to_string(),
         impact: "已暂停".to_string(),
         resume_target: ResumeTarget::CurrentStageRerun,
         options: vec![BlockerOption {
             id: "opt-rerun".to_string(),
             label: "方案 A：重跑当前阶段".to_string(),
+            effect: String::new(),
             description: "重跑".to_string(),
             pros: vec![],
             cons: vec![],
@@ -285,6 +300,17 @@ fn all_stage_output_json_schemas_define_items_and_properties() {
     for stage in StageKind::ALL_WITH_INTEGRATE {
         let schema = stage_output_json_schema(stage, 100);
         assert_valid_schema(&schema, stage.as_str());
+
+        // Asked for by the schema as well, so customized prompt templates still produce them.
+        let blocker = &schema["properties"]["blockers"]["items"];
+        let option = &blocker["properties"]["options"]["items"];
+        for (node, field) in [(blocker, "brief"), (option, "effect")] {
+            assert!(
+                node["required"].as_array().unwrap().contains(&json!(field)),
+                "{stage:?} does not require {field}"
+            );
+            assert!(node["properties"][field]["description"].is_string());
+        }
     }
 }
 
@@ -431,6 +457,7 @@ fn implement_and_verify_prompts_render_commit_conventions_and_issue_reference_po
             current_fix_loop: 0,
             auto_resolve_low_risk: false,
             fix_summary_limit: 100,
+            squash_commits: true,
         },
         integration: IntegrationContext::default(),
     };
@@ -442,8 +469,16 @@ fn implement_and_verify_prompts_render_commit_conventions_and_issue_reference_po
     assert!(impl_default.contains("Run cargo test"), "{impl_default}");
     assert!(impl_default.contains("## Git Commit 提交规范"), "{impl_default}");
     assert!(impl_default.contains("Conventional Commits"), "{impl_default}");
+    assert!(impl_default.contains("单 Commit 约束"), "{impl_default}");
+    assert!(impl_default.contains("git commit --amend"), "{impl_default}");
     assert!(impl_default.contains("关联当前 Issue 编号 `#42`"), "{impl_default}");
     assert!(impl_default.contains("(#42)"), "{impl_default}");
+
+    let mut multi_commit_ctx = base_ctx.clone();
+    multi_commit_ctx.policy.squash_commits = false;
+    let impl_multi =
+        render_stage_prompt(&templates, StageKind::Implement, None, &multi_commit_ctx).unwrap();
+    assert!(!impl_multi.contains("单 Commit 约束"), "{impl_multi}");
 
     let verify_default =
         render_stage_prompt(&templates, StageKind::Verify, None, &base_ctx).unwrap();
@@ -556,6 +591,7 @@ fn dismissed_blockers_are_excluded_and_auto_continue_prompt_guides_remaining_wor
         category: BlockerCategory::MissingInfo,
         severity: BlockerSeverity::Blocking,
         title: "缺少 QA 复测".to_string(),
+        brief: String::new(),
         context: "等待 QA 回复".to_string(),
         impact: "无法定性".to_string(),
         resume_target: ResumeTarget::CurrentStageRerun,

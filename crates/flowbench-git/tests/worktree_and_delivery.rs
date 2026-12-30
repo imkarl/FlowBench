@@ -546,6 +546,7 @@ async fn rebase_conflict_resolve_and_safe_land_respects_dirty_main_and_push_flag
         "main",
         IntegrationStrategy::Rebase,
         false,
+        true,
     )
     .await
     .unwrap();
@@ -700,6 +701,7 @@ async fn merge_integration_and_land_when_main_repo_is_on_other_branch() {
         &wt.worktree_path,
         "main",
         IntegrationStrategy::Merge,
+        true,
         true,
     )
     .await
@@ -1468,4 +1470,129 @@ async fn own_commits_keep_full_messages_and_leave_out_merged_upstream_work() {
         existing_default_branch_refs(&repo, "main").await,
         ["refs/heads/main", "refs/remotes/origin/main"]
     );
+}
+
+#[tokio::test]
+async fn prepare_integration_squashes_multi_commit_branch_and_preserves_single_commit_or_opt_out() {
+    let (_dir, _bare, local_repo) = setup_bare_and_clone().await;
+    let wt_root = _dir.path().join("worktrees");
+    let bootstrap = WorktreeBootstrapConfig::default();
+
+    // 1. Multi-commit branch with upstream advancement -> squashed into 1 linear commit on rebase
+    let wt1 = ensure_worktree(&local_repo, "main", &wt_root, 801, "Squash rebase", None, &bootstrap)
+        .await
+        .unwrap();
+    fs::write(wt1.worktree_path.join("a.txt"), "v1\n").unwrap();
+    run_git(&wt1.worktree_path, &["add", "a.txt"]).await.unwrap();
+    run_git(&wt1.worktree_path, &["commit", "-m", "feat: implement feature (#801)"]).await.unwrap();
+
+    fs::write(wt1.worktree_path.join("a.txt"), "v2\n").unwrap();
+    run_git(&wt1.worktree_path, &["add", "a.txt"]).await.unwrap();
+    run_git(&wt1.worktree_path, &["commit", "-m", "fix: address verify feedback"]).await.unwrap();
+
+    fs::write(wt1.worktree_path.join("b.txt"), "extra\n").unwrap();
+    run_git(&wt1.worktree_path, &["add", "b.txt"]).await.unwrap();
+    run_git(&wt1.worktree_path, &["commit", "-m", "test: add regression test"]).await.unwrap();
+
+    // Advance upstream main on an unrelated file
+    fs::write(local_repo.join("upstream.txt"), "from main\n").unwrap();
+    run_git(&local_repo, &["add", "upstream.txt"]).await.unwrap();
+    run_git(&local_repo, &["commit", "-m", "chore: upstream change"]).await.unwrap();
+    let main_before = head_commit_sha(&local_repo).await.unwrap();
+
+    let prep1 = prepare_worktree_integration(
+        &local_repo,
+        &wt1.worktree_path,
+        "main",
+        IntegrationStrategy::Rebase,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!prep1.had_conflicts);
+    assert_eq!(prep1.squashed_commit_count, 3);
+    assert_eq!(
+        prep1.squashed_commit_subjects,
+        vec![
+            "feat: implement feature (#801)".to_string(),
+            "fix: address verify feedback".to_string(),
+            "test: add regression test".to_string(),
+        ]
+    );
+    let head1 = head_commit_sha(&wt1.worktree_path).await.unwrap();
+    let commits1 = list_own_commits(&wt1.worktree_path, &head1, &[&main_before]).await.unwrap();
+    assert_eq!(commits1.len(), 1);
+    assert_eq!(commits1[0].subject, "feat: implement feature (#801)");
+    assert_eq!(fs::read_to_string(wt1.worktree_path.join("a.txt")).unwrap(), "v2\n");
+    assert_eq!(fs::read_to_string(wt1.worktree_path.join("b.txt")).unwrap(), "extra\n");
+
+    // 2. Already up-to-date branch with 2 commits MUST still be squashed into 1 commit
+    let wt2 = ensure_worktree(&local_repo, "main", &wt_root, 802, "Up to date squash", None, &bootstrap)
+        .await
+        .unwrap();
+    fs::write(wt2.worktree_path.join("c.txt"), "1\n").unwrap();
+    run_git(&wt2.worktree_path, &["add", "c.txt"]).await.unwrap();
+    run_git(&wt2.worktree_path, &["commit", "-m", "fix: initial fix (#802)"]).await.unwrap();
+    fs::write(wt2.worktree_path.join("c.txt"), "2\n").unwrap();
+    run_git(&wt2.worktree_path, &["add", "c.txt"]).await.unwrap();
+    run_git(&wt2.worktree_path, &["commit", "-m", "fix: followup"]).await.unwrap();
+
+    let prep2 = prepare_worktree_integration(
+        &local_repo,
+        &wt2.worktree_path,
+        "main",
+        IntegrationStrategy::Rebase,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(prep2.already_up_to_date);
+    assert_eq!(prep2.squashed_commit_count, 2);
+    let head2 = head_commit_sha(&wt2.worktree_path).await.unwrap();
+    let commits2 = list_own_commits(&wt2.worktree_path, &head2, &[&main_before]).await.unwrap();
+    assert_eq!(commits2.len(), 1);
+    assert_eq!(commits2[0].subject, "fix: initial fix (#802)");
+    assert_eq!(fs::read_to_string(wt2.worktree_path.join("c.txt")).unwrap(), "2\n");
+
+    // 3. Single commit branch is untouched (same SHA, squashed_commit_count == 0)
+    let prep2_again = prepare_worktree_integration(
+        &local_repo,
+        &wt2.worktree_path,
+        "main",
+        IntegrationStrategy::Rebase,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prep2_again.squashed_commit_count, 0);
+    assert_eq!(head_commit_sha(&wt2.worktree_path).await.unwrap(), head2);
+
+    // 4. Opting out (`squash_commits = false`) preserves all commits
+    let wt3 = ensure_worktree(&local_repo, "main", &wt_root, 803, "No squash", None, &bootstrap)
+        .await
+        .unwrap();
+    fs::write(wt3.worktree_path.join("d.txt"), "1\n").unwrap();
+    run_git(&wt3.worktree_path, &["add", "d.txt"]).await.unwrap();
+    run_git(&wt3.worktree_path, &["commit", "-m", "feat: first (#803)"]).await.unwrap();
+    fs::write(wt3.worktree_path.join("d.txt"), "2\n").unwrap();
+    run_git(&wt3.worktree_path, &["add", "d.txt"]).await.unwrap();
+    run_git(&wt3.worktree_path, &["commit", "-m", "feat: second (#803)"]).await.unwrap();
+
+    let prep3 = prepare_worktree_integration(
+        &local_repo,
+        &wt3.worktree_path,
+        "main",
+        IntegrationStrategy::Rebase,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prep3.squashed_commit_count, 0);
+    let head3 = head_commit_sha(&wt3.worktree_path).await.unwrap();
+    let commits3 = list_own_commits(&wt3.worktree_path, &head3, &[&main_before]).await.unwrap();
+    assert_eq!(commits3.len(), 2);
 }

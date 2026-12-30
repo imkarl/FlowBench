@@ -3,7 +3,7 @@
 //! Everything here is free of I/O so the filter, duplicate, completeness, and Markdown rules can
 //! be tested directly; reading the sheet and creating work items live in other crates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -300,17 +300,66 @@ impl SheetStatusPhase {
     }
 }
 
-/// What it takes to find a row's status cell again and be sure it is the same row.
+/// Where the status column of an imported sheet is and how to read the rows next to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SheetStatusRef {
     pub column: usize,
     /// Header of the status column at import time.
     pub header: String,
-    /// Column setup the title and fingerprint were taken with. Leaves out the status column,
-    /// whose content is expected to change.
+    /// Column setup of the import, without filters and without the status column itself.
     pub config: ImportSheetConfig,
-    pub title: String,
-    pub fingerprint: String,
+}
+
+/// The texts a row is recognised by. Row numbers change whenever rows are inserted or removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetRowKey {
+    pub problem: String,
+    pub steps: String,
+    pub expected: String,
+}
+
+impl SheetRowKey {
+    pub fn of(content: &ImportRowContent) -> Self {
+        let problem = content.text_of(ImportFieldRole::Problem);
+        Self {
+            // Some sheets only have a title.
+            problem: if problem.is_empty() {
+                content.title.trim().to_string()
+            } else {
+                problem
+            },
+            steps: content.text_of(ImportFieldRole::Steps),
+            expected: content.text_of(ImportFieldRole::Expected),
+        }
+    }
+
+    /// Spaces and line breaks are ignored: they change without anyone changing the text.
+    fn normalized(&self) -> [String; 3] {
+        [&self.problem, &self.steps, &self.expected]
+            .map(|text| text.chars().filter(|c| !c.is_whitespace()).collect())
+    }
+
+    /// The strongest rule by which both are the same row, if any.
+    pub fn same_row(&self, other: &Self) -> Option<StatusRowRule> {
+        same_row(&self.normalized(), &other.normalized())
+    }
+}
+
+fn same_row(a: &[String; 3], b: &[String; 3]) -> Option<StatusRowRule> {
+    let same_problem = a[0] == b[0];
+    let same_details = a[1] == b[1] && a[2] == b[2];
+    let has_problem = !a[0].is_empty();
+    // One of them alone, such as "正常显示", is shared by unrelated problems.
+    let has_details = !a[1].is_empty() && !a[2].is_empty();
+    if same_problem && same_details && (has_problem || has_details) {
+        Some(StatusRowRule::AllTexts)
+    } else if same_problem && has_problem {
+        Some(StatusRowRule::Problem)
+    } else if same_details && has_details {
+        Some(StatusRowRule::StepsAndExpected)
+    } else {
+        None
+    }
 }
 
 /// A row's status cell together with how to reach its document.
@@ -320,6 +369,9 @@ pub struct SheetStatusTarget {
     pub identity: SheetIdentity,
     #[serde(flatten)]
     pub row: SheetStatusRef,
+    /// Texts of the row when it was imported.
+    #[serde(default)]
+    pub key: SheetRowKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,43 +394,68 @@ pub struct SheetStatusResult {
     pub at: DateTime<Utc>,
 }
 
-/// Finds the imported row in the sheet as it is now. Rows move when others are inserted above, so
-/// the number alone proves nothing: the content must match, or at least a title that is unique.
-pub fn locate_status_row(
-    data: &SheetData,
-    expected: &SheetStatusRef,
-    row_number: u32,
-    fingerprint: impl Fn(&ImportRowContent) -> String,
-) -> Option<u32> {
-    let rows: Vec<(u32, ImportRowContent)> = data
-        .rows
+/// What an imported row was recognised by, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusRowRule {
+    AllTexts,
+    Problem,
+    StepsAndExpected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusRowMatch {
+    Found {
+        row: u32,
+        rule: StatusRowRule,
+    },
+    /// Several rows satisfy the same rule, so none of them is certain.
+    Conflict {
+        rule: StatusRowRule,
+        rows: Vec<u32>,
+    },
+    NotFound,
+    /// The imported row had too little text to be recognised by.
+    NotIdentifiable,
+}
+
+/// The texts of every row below the header, by row number.
+pub fn sheet_row_keys(data: &SheetData, config: &ImportSheetConfig) -> Vec<(u32, SheetRowKey)> {
+    data.rows
         .iter()
-        .filter(|r| r.row > expected.config.header_row)
-        .filter_map(|r| Some((r.row, extract_row_content(r, &expected.config)?)))
+        .filter(|r| r.row > config.header_row)
+        .filter_map(|r| Some((r.row, SheetRowKey::of(&extract_row_content(r, config)?))))
+        .collect()
+}
+
+/// Finds an imported row in the sheet as it is now. A weaker rule is only tried when no row at all
+/// satisfies the stronger one; several rows for one rule settle it as a conflict.
+pub fn match_status_row(rows: &[(u32, SheetRowKey)], key: &SheetRowKey) -> StatusRowMatch {
+    let key = key.normalized();
+    // A key that does not even match itself has too little text.
+    if same_row(&key, &key).is_none() {
+        return StatusRowMatch::NotIdentifiable;
+    }
+    let rules: Vec<(u32, StatusRowRule)> = rows
+        .iter()
+        .filter_map(|(n, k)| Some((*n, same_row(&key, &k.normalized())?)))
         .collect();
-    let same: Vec<u32> = rows
-        .iter()
-        .filter(|(_, content)| fingerprint(content) == expected.fingerprint)
-        .map(|(row, _)| *row)
-        .collect();
-    if same.contains(&row_number) {
-        return Some(row_number);
+    for rule in [
+        StatusRowRule::AllTexts,
+        StatusRowRule::Problem,
+        StatusRowRule::StepsAndExpected,
+    ] {
+        let found: Vec<u32> = rules
+            .iter()
+            .filter(|(_, r)| *r == rule)
+            .map(|(number, _)| *number)
+            .collect();
+        match found[..] {
+            [] => {}
+            [row] => return StatusRowMatch::Found { row, rule },
+            _ => return StatusRowMatch::Conflict { rule, rows: found },
+        }
     }
-    if !same.is_empty() {
-        return (same.len() == 1).then(|| same[0]);
-    }
-    // Details are often added after the import; the title still identifies the row then.
-    let title = collapse_whitespace(&expected.title);
-    if title.is_empty() {
-        return None;
-    }
-    let mut titled = rows
-        .iter()
-        .filter(|(_, content)| collapse_whitespace(&content.title) == title);
-    match (titled.next(), titled.next()) {
-        (Some((row, _)), None) => Some(*row),
-        _ => None,
-    }
+    StatusRowMatch::NotFound
 }
 
 // --- Imported rows ---
@@ -510,31 +587,40 @@ pub fn incomplete_reasons(content: &ImportRowContent) -> Vec<IncompleteReason> {
     reasons
 }
 
-/// `【<sheet name>-L<row>】`
-pub fn import_title_prefix(sheet_name: &str, row: u32) -> String {
-    format!("【{}-L{row}】", collapse_whitespace(sheet_name))
+fn doc_name(doc_title: &str) -> String {
+    let name = collapse_whitespace(doc_title);
+    if name.is_empty() {
+        "在线表格".to_string()
+    } else {
+        name
+    }
 }
 
-/// Removes a leading `【…-L<n>】`, so titles compare equal wherever the row sits.
-pub fn strip_import_prefix(title: &str) -> &str {
-    let trimmed = title.trim();
-    if let Some(rest) = trimmed.strip_prefix('【')
-        && let Some(end) = rest.find('】')
-        && let Some((_, line)) = rest[..end].rsplit_once("-L")
-        && !line.is_empty()
-        && line.chars().all(|c| c.is_ascii_digit())
-    {
-        return rest[end + '】'.len_utf8()..].trim_start();
-    }
-    trimmed
+/// `【<document name>】`
+pub fn import_title_prefix(doc_title: &str) -> String {
+    format!("【{}】", doc_name(doc_title))
+}
+
+/// Whether a task is titled `title`, with or without a leading `【…】` naming its source.
+fn has_title(task_title: &str, title: &str) -> bool {
+    let task_title = collapse_whitespace(task_title);
+    task_title.strip_suffix(title).is_some_and(|before| {
+        before.is_empty() || (before.starts_with('【') && before.trim_end().ends_with('】'))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DuplicateKind {
-    /// A task with the same `【sheet-L<row>】` prefix exists.
-    SamePrefix,
-    /// Another task has the same title, or was imported from identical content.
+    /// Imported before with the same content.
+    // Unfinished imports may still hold the name from when rows were compared by number.
+    #[serde(alias = "same_prefix")]
+    Imported,
+    /// A row with the same problem but other steps or another expected result was imported before.
+    SameProblem,
+    /// A row with the same steps and expected result but another problem was imported before.
+    SameDetails,
+    /// Another task has the same title.
     Similar,
     /// This row was imported before and the task has since been deleted. Informational.
     ImportedThenDeleted,
@@ -553,83 +639,134 @@ pub struct DuplicateInfo {
     pub kind: DuplicateKind,
     #[serde(default)]
     pub tasks: Vec<DuplicateTask>,
-    /// The prefix matches but the title differs, e.g. because rows were inserted above.
+    /// Other rows of this import that resemble the same earlier import.
     #[serde(default)]
-    pub title_differs: bool,
+    pub other_rows: Vec<String>,
+    /// What happens unless the user decides otherwise.
+    #[serde(default)]
+    pub default_action: DuplicateAction,
 }
 
-/// An earlier import, used to recognise rows whose task was deleted or renamed.
+/// An earlier import from the same document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportRecord {
-    pub doc_token: String,
-    pub sheet_id: String,
-    pub prefix: String,
     pub fingerprint: String,
+    /// Texts of the row when it was imported; empty for some older imports.
+    pub key: SheetRowKey,
     pub work_item_id: Option<String>,
 }
 
-pub fn detect_duplicate(
-    doc_token: &str,
-    row: &ImportRow,
+/// Compares the rows of an import with the earlier imports from the same document and with the
+/// existing tasks. Row numbers play no part: they change whenever the sheet is edited. The result
+/// has one entry per row.
+pub fn detect_duplicates(
+    rows: &[ImportRow],
     tasks: &[DuplicateTask],
     records: &[ImportRecord],
-) -> Option<DuplicateInfo> {
-    let prefix = row.prefix();
-    let title = collapse_whitespace(&row.content.title);
+) -> Vec<Option<DuplicateInfo>> {
+    let tasks_by_id: HashMap<&str, &DuplicateTask> =
+        tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let live: Vec<(&ImportRecord, &DuplicateTask)> = records
+        .iter()
+        .filter_map(|r| Some((r, *tasks_by_id.get(r.work_item_id.as_deref()?)?)))
+        .collect();
 
-    let earlier: Vec<&ImportRecord> = records
-        .iter()
-        .filter(|r| {
-            r.doc_token == doc_token
-                && r.sheet_id == row.sheet_id
-                && r.fingerprint == row.fingerprint
-        })
-        .collect();
-    let imported_ids: HashSet<&str> = earlier
-        .iter()
-        .filter_map(|r| r.work_item_id.as_deref())
-        .collect();
-    let same_prefix: Vec<DuplicateTask> = tasks
-        .iter()
-        .filter(|t| t.title.trim_start().starts_with(&prefix))
-        .cloned()
-        .collect();
-    if !same_prefix.is_empty() {
-        // The agent or the user may have reworded the task; an unchanged row is still the same.
-        let title_differs = !same_prefix.iter().any(|t| {
-            imported_ids.contains(t.id.as_str())
-                || collapse_whitespace(strip_import_prefix(&t.title)) == title
-        });
-        return Some(DuplicateInfo {
-            kind: DuplicateKind::SamePrefix,
-            tasks: same_prefix,
-            title_differs,
+    // Earlier imports each row resembles without being the same, as indices into `live`.
+    let mut resembled: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    let mut found: Vec<Option<DuplicateInfo>> = Vec::with_capacity(rows.len());
+    for (row, resembled) in rows.iter().zip(&mut resembled) {
+        let key = SheetRowKey::of(&row.content);
+        let rule = |record: &ImportRecord| {
+            if record.fingerprint == row.fingerprint {
+                Some(StatusRowRule::AllTexts)
+            } else {
+                key.same_row(&record.key)
+            }
+        };
+        let rules: Vec<Option<StatusRowRule>> = live.iter().map(|(r, _)| rule(r)).collect();
+        let hits = |wanted: StatusRowRule| -> Vec<usize> {
+            (0..live.len())
+                .filter(|i| rules[*i] == Some(wanted))
+                .collect()
+        };
+        let info = |kind, tasks, default_action| {
+            Some(DuplicateInfo {
+                kind,
+                tasks,
+                other_rows: Vec::new(),
+                default_action,
+            })
+        };
+        let tasks_of = |hits: &[usize]| -> Vec<DuplicateTask> {
+            hits.iter().map(|i| live[*i].1.clone()).collect()
+        };
+
+        let same = hits(StatusRowRule::AllTexts);
+        if !same.is_empty() {
+            found.push(info(
+                DuplicateKind::Imported,
+                tasks_of(&same),
+                DuplicateAction::Skip,
+            ));
+            continue;
+        }
+        let mut partial = hits(StatusRowRule::Problem);
+        let kind = if partial.is_empty() {
+            DuplicateKind::SameDetails
+        } else {
+            DuplicateKind::SameProblem
+        };
+        partial.extend(hits(StatusRowRule::StepsAndExpected));
+        if !partial.is_empty() {
+            found.push(info(kind, tasks_of(&partial), DuplicateAction::Import));
+            *resembled = partial;
+            continue;
+        }
+
+        let title = collapse_whitespace(&row.content.title);
+        // Generic titles such as "设置页" repeat across unrelated problems.
+        let similar: Vec<DuplicateTask> = if title.chars().count() >= IMPORT_MIN_TITLE_CHARS {
+            tasks
+                .iter()
+                .filter(|t| has_title(&t.title, &title))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        found.push(if !similar.is_empty() {
+            info(DuplicateKind::Similar, similar, DuplicateAction::Pending)
+        } else if records
+            .iter()
+            .any(|r| r.work_item_id.is_none() && rule(r) == Some(StatusRowRule::AllTexts))
+        {
+            info(
+                DuplicateKind::ImportedThenDeleted,
+                Vec::new(),
+                DuplicateAction::Pending,
+            )
+        } else {
+            None
         });
     }
 
-    // Generic titles such as "设置页" repeat across unrelated problems.
-    let comparable_title = title.chars().count() >= IMPORT_MIN_TITLE_CHARS;
-    let similar: Vec<DuplicateTask> = tasks
-        .iter()
-        .filter(|t| {
-            imported_ids.contains(t.id.as_str())
-                || (comparable_title && collapse_whitespace(strip_import_prefix(&t.title)) == title)
-        })
-        .cloned()
-        .collect();
-    if !similar.is_empty() {
-        return Some(DuplicateInfo {
-            kind: DuplicateKind::Similar,
-            tasks: similar,
-            title_differs: false,
-        });
+    // Of several rows resembling the same earlier import, only the last one is imported by default.
+    for (index, info) in found.iter_mut().enumerate() {
+        let Some(info) = info else { continue };
+        let others: Vec<usize> = (0..rows.len())
+            .filter(|other| {
+                *other != index
+                    && resembled[*other]
+                        .iter()
+                        .any(|r| resembled[index].contains(r))
+            })
+            .collect();
+        if others.iter().any(|other| *other > index) {
+            info.default_action = DuplicateAction::Skip;
+        }
+        info.other_rows = others.iter().map(|other| rows[*other].place()).collect();
     }
-
-    (!earlier.is_empty()).then(|| DuplicateInfo {
-        kind: DuplicateKind::ImportedThenDeleted,
-        tasks: Vec::new(),
-        title_differs: false,
-    })
+    found
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -785,8 +922,13 @@ pub struct ImportRow {
 }
 
 impl ImportRow {
-    pub fn prefix(&self) -> String {
-        import_title_prefix(&self.sheet_name, self.row_number)
+    /// Where the row was when the sheet was read, for display only.
+    pub fn place(&self) -> String {
+        format!(
+            "{} 第 {} 行",
+            collapse_whitespace(&self.sheet_name),
+            self.row_number
+        )
     }
 
     fn needs_duplicate_decision(&self) -> bool {
@@ -802,7 +944,7 @@ impl ImportRow {
             d.as_ref().map(|d| {
                 let mut ids: Vec<String> = d.tasks.iter().map(|t| t.id.clone()).collect();
                 ids.sort();
-                (d.kind, ids)
+                (d.kind, ids, d.other_rows.clone(), d.default_action)
             })
         };
         let changed = key(&self.duplicate) != key(&next);
@@ -810,10 +952,10 @@ impl ImportRow {
         if !changed {
             return false;
         }
-        self.duplicate_action = match self.duplicate.as_ref().map(|d| d.kind) {
-            Some(DuplicateKind::SamePrefix) => DuplicateAction::Skip,
-            _ => DuplicateAction::Pending,
-        };
+        self.duplicate_action = self
+            .duplicate
+            .as_ref()
+            .map_or(DuplicateAction::Pending, |d| d.default_action);
         self.needs_duplicate_decision()
     }
 
@@ -887,7 +1029,7 @@ pub fn build_import_task(row: &ImportRow, source: &ImportSource) -> (String, Str
     };
     let title = format!(
         "{}{}",
-        row.prefix(),
+        import_title_prefix(&source.doc_title),
         if raw_title.is_empty() {
             fallback()
         } else {
@@ -922,13 +1064,9 @@ pub fn build_import_task(row: &ImportRow, source: &ImportSource) -> (String, Str
     if !body.is_empty() {
         body.push_str("\n\n");
     }
-    let doc = if source.doc_title.trim().is_empty() {
-        "在线表格".to_string()
-    } else {
-        collapse_whitespace(&source.doc_title)
-    };
     let label = format!(
-        "{doc} / {} / 第 {} 行",
+        "{} / {} / 导入时第 {} 行",
+        doc_name(&source.doc_title),
         collapse_whitespace(&row.sheet_name),
         row.row_number
     )

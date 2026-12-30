@@ -38,6 +38,8 @@ export function Modal({ open, onClose, title, bare = false, size = 'md', childre
       first.focus();
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      // A dialog opened from inside this one handles the keyboard until it closes.
+      if (panel?.querySelector('[role="dialog"]')) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onCloseRef.current();

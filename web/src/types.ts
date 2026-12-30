@@ -34,6 +34,7 @@ export interface IntegrationPolicy {
   auto_mode: AutoIntegrationMode;
   auto_push_default_branch: boolean;
   auto_cleanup_after_merge: boolean;
+  squash_commits: boolean;
 }
 
 export interface BlockerPolicy {
@@ -51,6 +52,7 @@ export interface WorkItemIntegration {
   strategy: IntegrationStrategy;
   target_branch: string;
   push_default_branch: boolean;
+  squash_commits?: boolean;
   target_base_sha?: string | null;
   had_conflicts: boolean;
   conflict_files: string[];
@@ -305,6 +307,8 @@ export interface WorkItem {
   latest_resume_command?: string | null;
   /** Present on list and detail responses only. */
   workspace?: WorkspaceState;
+  /** Present on list responses only; stages that never ran are absent. */
+  stage_timings?: StageTiming[];
   total_input_tokens: number;
   total_output_tokens: number;
   total_cost_usd: number;
@@ -361,9 +365,20 @@ export interface StageRun {
   finished_at?: string | null;
 }
 
+/** Time spent in one stage over all of its runs, retries and rework included. */
+export interface StageTiming {
+  stage: StageKind;
+  runs: number;
+  finished_ms: number;
+  /** Start of the run still in progress, not counted in `finished_ms`. */
+  running_since?: string | null;
+}
+
 export interface BlockerOption {
   id: string;
   label: string;
+  /** What picking it leads to, in one plain sentence. Missing on older blockers. */
+  effect?: string;
   description: string;
   pros: string[];
   cons: string[];
@@ -380,6 +395,8 @@ export interface DecisionBlocker {
   category: BlockerCategory;
   severity: BlockerSeverity;
   title: string;
+  /** Plain summary for the person deciding. Missing on older blockers. */
+  brief?: string;
   context: string;
   impact: string;
   resume_target: ResumeTarget;
@@ -686,17 +703,21 @@ export interface DoctorReport {
   service?: ServiceStatus | null;
 }
 
+export interface AgentRunEvent {
+  timestamp: string;
+  kind: string;
+  title: string;
+  detail?: string | null;
+  percent?: number | null;
+  session_id?: string | null;
+  /** The agent's own JSON event; absent for plain-text output. */
+  raw?: unknown;
+}
+
 export interface RunLogsResponse {
   run_id: string;
   cleaned?: boolean;
-  events: Array<{
-    timestamp: string;
-    kind: string;
-    title: string;
-    detail?: string | null;
-    percent?: number | null;
-    session_id?: string | null;
-  }>;
+  events: AgentRunEvent[];
   stderr: string;
   raw_stdout_tail: string;
 }
@@ -822,9 +843,10 @@ export interface ImportRow {
     error?: string | null;
   }>;
   duplicate: {
-    kind: 'same_prefix' | 'similar' | 'imported_then_deleted';
+    kind: 'imported' | 'same_problem' | 'same_details' | 'similar' | 'imported_then_deleted';
     tasks: Array<{ id: string; title: string; status: WorkItemStatus; archived: boolean }>;
-    title_differs: boolean;
+    /** Other rows of this import that resemble the same earlier import. */
+    other_rows: string[];
   } | null;
   duplicate_action: DuplicateAction;
   incomplete: IncompleteReason[];

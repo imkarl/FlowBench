@@ -103,6 +103,9 @@ export function filterOptions(
 export const isConfigured = (config: ImportSheetConfig) =>
   config.title_column !== null || config.fields.length > 0;
 
+/** Where a row was when the sheet was read. */
+export const rowPlace = (row: ImportRow) => `${row.sheet_name} 第 ${row.row_number} 行`;
+
 export const needsDuplicateDecision = (row: ImportRow) =>
   row.selected && Boolean(row.duplicate) && row.duplicate?.kind !== 'imported_then_deleted';
 

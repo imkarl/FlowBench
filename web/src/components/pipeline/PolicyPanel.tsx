@@ -115,6 +115,16 @@ export function PolicyPanel({ draft, onChange, commitSettingsPath }: PolicyPanel
           </SettingRow>
         )}
         <SettingRow
+          title="合入前压缩为单个提交"
+          description="编码与返工阶段要求合并为 1 个提交，并在合入默认分支前自动压缩多余提交，确保每个任务只产 1 个 Commit"
+        >
+          <Switch
+            label="合入前压缩为单个提交"
+            checked={integration.squash_commits}
+            onChange={(squash_commits) => patchIntegration({ squash_commits })}
+          />
+        </SettingRow>
+        <SettingRow
           title="合入后清理"
           description="删除隔离 Worktree、本地任务分支和临时文件；手动合入同样适用"
         >

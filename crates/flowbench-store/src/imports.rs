@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use flowbench_core::{
-    ImportRecord, ImportRow, ImportSession, ImportSheetConfig, SheetStatusOutcome,
+    ImportRecord, ImportRow, ImportSession, ImportSheetConfig, SheetRowKey, SheetStatusOutcome,
     SheetStatusPhase, SheetStatusResult, SheetStatusTarget, WorkItem, WorkItemStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -187,7 +187,7 @@ impl Store {
             let mut row = read_row(&tx, session_id, &task.row_id)?
                 .ok_or_else(|| StoreError::NotFound(format!("import row {}", task.row_id)))?;
             if row.imported {
-                return Err(StoreError::Conflict(format!("{} 已经导入过", row.prefix())));
+                return Err(StoreError::Conflict(format!("{} 已经导入过", row.place())));
             }
             let id = insert_problem_work_item(
                 &tx,
@@ -199,14 +199,14 @@ impl Store {
             tx.execute(
                 "INSERT INTO import_records
                     (repo_id, doc_token, sheet_id, row_number, prefix, fingerprint, work_item_id, created_at,
-                     status_target)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     status_target, row_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     task.problem.repo_id,
                     task.doc_token,
                     row.sheet_id,
                     row.row_number,
-                    row.prefix(),
+                    row.place(),
                     row.fingerprint,
                     id,
                     Utc::now().to_rfc3339(),
@@ -214,6 +214,7 @@ impl Store {
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?,
+                    serde_json::to_string(&SheetRowKey::of(&row.content))?,
                 ],
             )?;
             row.imported = true;
@@ -233,17 +234,26 @@ impl Store {
     ) -> StoreResult<Vec<ImportRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT doc_token, sheet_id, prefix, fingerprint, work_item_id
+            "SELECT fingerprint, work_item_id, row_key, status_target
              FROM import_records WHERE repo_id = ?1 AND doc_token = ?2 ORDER BY id",
         )?;
         let records = stmt
             .query_map(params![repo_id, doc_token], |r| {
+                let key: Option<String> = r.get(2)?;
+                let target: Option<String> = r.get(3)?;
+                // Older records have the texts only when their status column was followed.
+                let key = key
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .or_else(|| {
+                        serde_json::from_str::<SheetStatusTarget>(&target?)
+                            .ok()
+                            .map(|t| t.key)
+                    })
+                    .unwrap_or_default();
                 Ok(ImportRecord {
-                    doc_token: r.get(0)?,
-                    sheet_id: r.get(1)?,
-                    prefix: r.get(2)?,
-                    fingerprint: r.get(3)?,
-                    work_item_id: r.get(4)?,
+                    fingerprint: r.get(0)?,
+                    key,
+                    work_item_id: r.get(1)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -444,7 +454,7 @@ pub(crate) fn queue_sheet_status(
     Ok(())
 }
 
-pub(crate) fn ensure_sheet_status_columns(conn: &Connection) -> StoreResult<()> {
+pub(crate) fn ensure_import_record_columns(conn: &Connection) -> StoreResult<()> {
     let cols: Vec<String> = conn
         .prepare("PRAGMA table_info(import_records)")?
         .query_map([], |r| r.get::<_, String>(1))?
@@ -456,6 +466,7 @@ pub(crate) fn ensure_sheet_status_columns(conn: &Connection) -> StoreResult<()> 
         ("status_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("status_next_at", "TEXT"),
         ("status_result", "TEXT"),
+        ("row_key", "TEXT"),
     ] {
         if !cols.iter().any(|c| c == name) {
             conn.execute(

@@ -10,7 +10,7 @@ import {
   PauseCircle,
   type LucideIcon,
 } from 'lucide-react';
-import type { StageKind, StageRun, WorkItem, WorkItemStatus } from '../types';
+import type { StageKind, StageRun, StageTiming, WorkItem, WorkItemStatus } from '../types';
 
 export type Tone = 'accent' | 'warn' | 'ok' | 'danger' | 'neutral';
 
@@ -69,6 +69,19 @@ const RUNNING: WorkItemStatus[] = [
   'verifying',
   'integrating',
 ];
+
+/** Statuses of the `active` group, in the order a task goes through them. */
+export const ACTIVE_STATUSES = [
+  'queued',
+  'preparing',
+  'analyzing',
+  'planning',
+  'implementing',
+  'verifying',
+  'integrating',
+  'waiting_quota',
+] as const satisfies readonly WorkItemStatus[];
+export type ActiveStatus = (typeof ACTIVE_STATUSES)[number];
 
 export function groupOf(status: WorkItemStatus): WorkItemGroup {
   switch (status) {
@@ -213,9 +226,24 @@ export function formatDuration(startIso: string, endIso?: string | null): string
   const start = Date.parse(startIso);
   const end = endIso ? Date.parse(endIso) : Date.now();
   if (Number.isNaN(start) || Number.isNaN(end)) return '';
-  const secs = Math.max(0, Math.round((end - start) / 1000));
+  return formatMs(end - start);
+}
+
+/** Total time in a stage, counting the run in progress up to now. */
+export function formatStageTiming(timing: StageTiming): string {
+  const running = timing.running_since ? Date.now() - Date.parse(timing.running_since) : 0;
+  const total = formatMs(timing.finished_ms + Math.max(0, running));
+  return timing.runs > 1 ? `${total}（共 ${timing.runs} 次）` : total;
+}
+
+function formatMs(ms: number): string {
+  const secs = Math.max(0, Math.round(ms / 1000));
   if (secs < 60) return `${secs} 秒`;
   const mins = Math.floor(secs / 60);
   if (mins < 60) return `${mins} 分 ${secs % 60} 秒`;
   return `${Math.floor(mins / 60)} 小时 ${mins % 60} 分`;
+}
+
+export function decisionHeading(openCount: number): string {
+  return openCount > 1 ? `有 ${openCount} 个问题需要你决定` : '有一个问题需要你决定';
 }

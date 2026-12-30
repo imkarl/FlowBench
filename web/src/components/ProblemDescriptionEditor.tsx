@@ -36,6 +36,8 @@ export interface ProblemDescriptionEditorProps {
   disabled?: boolean;
   placeholder?: string;
   ariaLabel?: string;
+  /** Where the caret starts when the editor mounts. */
+  initialCaret?: number;
   onUploadingChange?: (uploading: boolean) => void;
   onUploadError?: (message: string) => void;
 }
@@ -74,6 +76,7 @@ export function ProblemDescriptionEditor({
   disabled = false,
   placeholder = '描述问题现象、复现步骤或期望改动（支持 Markdown，可直接粘贴图片；也可粘贴 Issue 链接或 #42）',
   ariaLabel = '任务内容',
+  initialCaret,
   onUploadingChange,
   onUploadError,
 }: ProblemDescriptionEditorProps) {
@@ -89,6 +92,12 @@ export function ProblemDescriptionEditor({
   const uploadSeqRef = useRef(0);
   const dragDepthRef = useRef(0);
   const pendingUrlsRef = useRef<Set<string>>(new Set());
+
+  const initialCaretRef = useRef(initialCaret);
+  useEffect(() => {
+    const caret = initialCaretRef.current;
+    if (caret !== undefined) textareaRef.current?.setSelectionRange(caret, caret);
+  }, []);
 
   const uploadingCount = pendingUploads.length;
 
@@ -369,7 +378,7 @@ export function ProblemDescriptionEditor({
           ref={textareaRef}
           data-autofocus
           aria-label={ariaLabel}
-          rows={6}
+          rows={12}
           disabled={disabled}
           value={value}
           onChange={(e) => onChange(e.target.value)}

@@ -86,6 +86,7 @@ async fn paused_for_decision_returns_409_and_port_validation_rejects_conflict() 
                 category: BlockerCategory::Ambiguity,
                 severity: BlockerSeverity::Blocking,
                 title: "Need decision".to_string(),
+                brief: String::new(),
                 context: "ctx".to_string(),
                 impact: "imp".to_string(),
                 resume_target: ResumeTarget::NextStageWithDecision,
@@ -94,6 +95,7 @@ async fn paused_for_decision_returns_409_and_port_validation_rejects_conflict() 
                 options: vec![BlockerOption {
                     id: "opt-a".to_string(),
                     label: "A".to_string(),
+                    effect: String::new(),
                     description: "Desc".to_string(),
                     pros: vec!["Pro".to_string()],
                     cons: vec!["Con".to_string()],
@@ -994,6 +996,23 @@ async fn work_item_responses_report_workspace_cleanup_state() {
         workspace().await,
         json!({ "worktree": "present", "branch": "present", "files": "present" })
     );
+
+    // Only the list carries stage timings; the detail has the runs themselves.
+    let list = send_req(
+        &app,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/work-items")
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(list.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["work_items"][0]["stage_timings"], json!([]));
 
     // Deleted by hand: the record still points at it.
     fs::remove_dir_all(&worktree).unwrap();

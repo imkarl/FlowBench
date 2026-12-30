@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use chrono::Utc;
 use flowbench_core::{
-    CheckpointKind, CheckpointSource, SheetStatusOutcome, locate_status_row, sheet_headers,
+    CheckpointKind, CheckpointSource, SheetData, SheetStatusOutcome, StatusRowMatch, StatusRowRule,
+    match_status_row, sheet_headers, sheet_row_keys,
 };
 use flowbench_feishu::{LarkError, column_letters};
 use flowbench_store::SheetStatusJob;
 use serde_json::json;
 use tracing::warn;
 
-use crate::imports::{ImportService, content_fingerprint};
+use crate::imports::ImportService;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(3);
 /// Waits between attempts while Feishu cannot be reached or refuses; afterwards it is given up
@@ -33,6 +34,20 @@ fn skipped(message: String) -> Outcome {
         kind: SheetStatusOutcome::Skipped,
         message,
     }
+}
+
+fn row_list(rows: &[u32]) -> String {
+    let shown: Vec<String> = rows.iter().take(10).map(u32::to_string).collect();
+    let more = if rows.len() > 10 { " 等" } else { "" };
+    format!("第 {}{more} 行", shown.join("、"))
+}
+
+fn text_at(data: &SheetData, row: u32, column: usize) -> &str {
+    data.rows
+        .iter()
+        .find(|r| r.row == row)
+        .and_then(|r| r.cells.get(column))
+        .map_or("", |c| c.text.as_str())
 }
 
 impl ImportService {
@@ -156,18 +171,54 @@ impl ImportService {
                 expected.header
             ))));
         }
-        let Some(row) = locate_status_row(&data, expected, job.row_number, content_fingerprint)
-        else {
-            return Ok(Some(skipped(format!(
-                "第 {} 行已不是导入时的内容，也找不到唯一对应的行，没有修改",
-                job.row_number
-            ))));
+        let keys = sheet_row_keys(&data, &expected.config);
+        let (row, rule) = match match_status_row(&keys, &target.key) {
+            StatusRowMatch::Found { row, rule } => (row, rule),
+            StatusRowMatch::Conflict { rule, rows } => {
+                let same = match rule {
+                    StatusRowRule::AllTexts => "问题描述、复现步骤和期望表现",
+                    StatusRowRule::Problem => "问题描述",
+                    StatusRowRule::StepsAndExpected => "复现步骤和期望表现",
+                };
+                return Ok(Some(skipped(format!(
+                    "{}的{same}都与导入时一致，无法确定是哪一行，没有修改",
+                    row_list(&rows)
+                ))));
+            }
+            StatusRowMatch::NotFound => {
+                return Ok(Some(skipped(
+                    "表格中没有问题描述与导入时一致的行，也没有复现步骤和期望表现都一致的行，没有修改"
+                        .to_string(),
+                )));
+            }
+            StatusRowMatch::NotIdentifiable => {
+                return Ok(Some(skipped(
+                    "导入时没有问题描述，复现步骤和期望表现也不完整，无法确认是哪一行，没有修改"
+                        .to_string(),
+                )));
+            }
         };
-        let address = if row == job.row_number {
-            format!("{letters}{row}")
-        } else {
-            format!("{letters}{row}（导入时在第 {} 行）", job.row_number)
+        let place = |row: u32| {
+            let mut notes = Vec::new();
+            if row != job.row_number {
+                notes.push(format!("导入时在第 {} 行", job.row_number));
+            }
+            match rule {
+                StatusRowRule::AllTexts => {}
+                StatusRowRule::Problem => {
+                    notes.push("按问题描述匹配，复现步骤或期望表现有改动".to_string());
+                }
+                StatusRowRule::StepsAndExpected => {
+                    notes.push("按复现步骤和期望表现匹配，问题描述有改动".to_string());
+                }
+            }
+            if notes.is_empty() {
+                format!("{letters}{row}")
+            } else {
+                format!("{letters}{row}（{}）", notes.join("；"))
+            }
         };
+        let address = place(row);
         if self
             .lark
             .is_merged(&book.token, &sheet.sheet_id, column, row, identity)
@@ -178,11 +229,10 @@ impl ImportService {
             ))));
         }
 
-        let read = || {
-            self.lark
-                .cell(&book.token, &sheet.sheet_id, column, row, identity)
-        };
-        let current = read().await?;
+        let current = self
+            .lark
+            .cell(&book.token, &sheet.sheet_id, column, row, identity)
+            .await?;
         if current.revision != data.revision {
             return Ok(None);
         }
@@ -215,19 +265,55 @@ impl ImportService {
                 identity,
             )
             .await?;
-        // A mismatch at the last moment is not reported as an error, only the cell can tell.
-        let after = read().await?.text;
-        Ok(Some(if after == to {
-            Outcome {
+
+        // Rows may have shifted in the instant before the write, and a cell that no longer matched
+        // is not reported as an error. Only the sheet itself can tell what was changed.
+        let book = self.lark.workbook(&target.doc_url, identity).await?;
+        let Some(sheet) = book.sheets.iter().find(|s| s.sheet_id == job.sheet_id) else {
+            return Ok(None);
+        };
+        let after = self.lark.sheet(&book.token, sheet, identity).await?;
+        let written = keys.iter().find(|(n, _)| *n == row).map(|(_, key)| key);
+        let same: Vec<u32> = sheet_row_keys(&after, &expected.config)
+            .iter()
+            .filter(|(_, key)| Some(key) == written)
+            .map(|(n, _)| *n)
+            .collect();
+        let now = match same[..] {
+            _ if same.contains(&row) => Some(row),
+            [moved] => Some(moved),
+            _ => None,
+        };
+        if let Some(now) = now
+            && text_at(&after, now, column) == to
+        {
+            return Ok(Some(Outcome {
                 kind: SheetStatusOutcome::Updated,
-                message: format!("{address}：「{from}」→「{to}」"),
-            }
-        } else if after == from {
-            return Err(LarkError::Other(format!(
-                "飞书没有执行修改，{address} 仍是「{from}」"
-            )));
-        } else {
-            skipped(format!("{address} 刚刚被改为「{after}」，没有修改"))
+                message: format!("{}：「{from}」→「{to}」", place(now)),
+            }));
+        }
+        let left = text_at(&after, row, column);
+        if now == Some(row) {
+            return if left == from {
+                Err(LarkError::Other(format!(
+                    "飞书没有执行修改，{address} 仍是「{from}」"
+                )))
+            } else {
+                Ok(Some(skipped(format!(
+                    "{address} 刚刚被改为「{left}」，没有修改"
+                ))))
+            };
+        }
+        if left != to {
+            // The write found another value there, so nothing was changed.
+            return Ok(None);
+        }
+        let task_row = now.map_or("已找不到".to_string(), |n| format!("现在在第 {n} 行"));
+        Ok(Some(Outcome {
+            kind: SheetStatusOutcome::Failed,
+            message: format!(
+                "写入时表格的行正在变动，可能改错了行：{letters}{row} 现在是「{to}」，而这个任务的问题{task_row}。请检查表格后重试"
+            ),
         }))
     }
 }

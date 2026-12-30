@@ -172,9 +172,8 @@ fn a_status_update_is_requested_once_per_phase_and_survives_newer_requests() {
                         column: 5,
                         header: "状态".into(),
                         config,
-                        title: "t".into(),
-                        fingerprint: "f".into(),
                     },
+                    key: SheetRowKey::default(),
                 }),
                 ..task(&repo.id, "r1", WorkItemStatus::Queued)
             },
@@ -232,4 +231,56 @@ fn a_status_update_is_requested_once_per_phase_and_survives_newer_requests() {
 
     set(&followed.id, WorkItemStatus::Implementing);
     assert_eq!(due()[0].phase, SheetStatusPhase::InProgress, "rework");
+}
+
+#[test]
+fn records_keep_the_texts_of_their_row_and_older_ones_take_them_from_the_status_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    // A database from before the texts were kept.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE import_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id TEXT NOT NULL,
+                doc_token TEXT NOT NULL, sheet_id TEXT NOT NULL, row_number INTEGER NOT NULL,
+                prefix TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                work_item_id TEXT REFERENCES work_items(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL)",
+        )
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    let repo = repo(&store);
+    store.create_import_session(&session(&repo.id)).unwrap();
+    store
+        .replace_import_rows("ses", &[row("r1", 1), row("r2", 2)])
+        .unwrap();
+    for id in ["r1", "r2"] {
+        store
+            .create_import_work_item("ses", task(&repo.id, id, WorkItemStatus::Queued))
+            .unwrap();
+    }
+    let problems = |store: &Store| -> Vec<String> {
+        store
+            .list_import_records(&repo.id, "doc")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key.problem)
+            .collect()
+    };
+    assert_eq!(problems(&store), ["问题 1", "问题 2"]);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE import_records SET row_key = NULL", [])
+        .unwrap();
+    let target = serde_json::json!({
+        "doc_url": "u", "identity": "user", "column": 1, "header": "状态",
+        "config": {"sheet_id": "s1"}, "key": {"problem": "旧问题", "steps": "", "expected": ""},
+    });
+    conn.execute(
+        "UPDATE import_records SET status_target = ?1 WHERE row_number = 1",
+        [target.to_string()],
+    )
+    .unwrap();
+    assert_eq!(problems(&store), ["旧问题", ""]);
 }

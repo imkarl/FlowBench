@@ -40,7 +40,8 @@ use flowbench_git::{
     is_rebase_in_progress, land_worktree_to_default_branch, list_own_commits,
     prepare_worktree_integration, push_branch, push_commit_to_remote_branch,
     push_default_branch_only, read_repo_commit_conventions, read_repo_conventions,
-    remove_path_blocking, verify_worktree_ready_to_land, worktree_uncommitted_files,
+    remove_path_blocking, squash_branch_commits_onto, verify_worktree_ready_to_land,
+    worktree_uncommitted_files,
 };
 use flowbench_github::{GitHubClient, SearchIssuesResponse, parse_rfc3339_opt};
 use flowbench_store::{
@@ -175,6 +176,8 @@ pub struct DeliverRequest {
     pub review_feedback: Option<String>,
     #[serde(default)]
     pub push_default_branch: bool,
+    #[serde(default)]
+    pub squash_commits: Option<bool>,
 }
 
 struct RunningTaskHandle {
@@ -2415,6 +2418,10 @@ impl Orchestrator {
                                 .as_ref()
                                 .map(|e| e.push_default_branch)
                                 .unwrap_or(false),
+                            squash_commits: existing
+                                .as_ref()
+                                .map(|e| e.squash_commits)
+                                .unwrap_or(true),
                             target_base_sha: existing
                                 .as_ref()
                                 .and_then(|e| e.target_base_sha.clone())
@@ -2569,6 +2576,10 @@ impl Orchestrator {
                     .as_ref()
                     .map(|e| e.push_default_branch)
                     .unwrap_or(false),
+                squash_commits: existing
+                    .as_ref()
+                    .map(|e| e.squash_commits)
+                    .unwrap_or(true),
                 target_base_sha: existing
                     .as_ref()
                     .and_then(|e| e.target_base_sha.clone())
@@ -3117,6 +3128,7 @@ impl Orchestrator {
                         strategy,
                         target_branch: repo.default_branch.clone(),
                         push_default_branch: pipeline.integration_policy.auto_push_default_branch,
+                        squash_commits: pipeline.integration_policy.squash_commits,
                         target_base_sha: None,
                         had_conflicts: false,
                         conflict_files: vec![],
@@ -3373,6 +3385,7 @@ impl Orchestrator {
                     category: BlockerCategory::Ambiguity,
                     severity: BlockerSeverity::ConfirmationRequired,
                     title,
+                    brief: String::new(),
                     context,
                     impact,
                     resume_target: ResumeTarget::CurrentStageRerun,
@@ -3766,12 +3779,20 @@ impl Orchestrator {
                 } else {
                     IntegrationStrategy::Merge
                 };
+                let effective_pipeline = self
+                    .store
+                    .get_pipeline_config()?
+                    .merge_override(repo.pipeline_override.as_ref());
+                let squash_commits = req
+                    .squash_commits
+                    .unwrap_or(effective_pipeline.integration_policy.squash_commits);
 
                 let integration = WorkItemIntegration {
                     work_item_id: work_item_id.to_string(),
                     strategy,
                     target_branch: repo.default_branch.clone(),
                     push_default_branch: req.push_default_branch,
+                    squash_commits,
                     target_base_sha: None,
                     had_conflicts: false,
                     conflict_files: vec![],
@@ -4237,6 +4258,7 @@ impl Orchestrator {
                         strategy: IntegrationStrategy::Rebase,
                         target_branch: repo.default_branch.clone(),
                         push_default_branch: false,
+                        squash_commits: pipeline.integration_policy.squash_commits,
                         target_base_sha: None,
                         had_conflicts: false,
                         conflict_files: vec![],
@@ -4321,6 +4343,7 @@ impl Orchestrator {
                     &integration.target_branch,
                     integration.strategy,
                     integration.push_default_branch,
+                    integration.squash_commits,
                 )
                 .await
                 {
@@ -4416,10 +4439,22 @@ impl Orchestrator {
                         prep.strategy.display_label()
                     )
                 };
-                let prep_detail = if prep.conflict_files.is_empty() {
-                    format!("目标基线: {} ({})", prep.target_ref, &prep.target_base_sha[..prep.target_base_sha.len().min(8)])
+                let squash_note = if prep.squashed_commit_count > 1 {
+                    format!(
+                        " · 已将 {} 个提交自动压缩为 1 个提交",
+                        prep.squashed_commit_count
+                    )
                 } else {
-                    format!("冲突文件: {}", prep.conflict_files.join(", "))
+                    String::new()
+                };
+                let prep_detail = if prep.conflict_files.is_empty() {
+                    format!(
+                        "目标基线: {} ({}){squash_note}",
+                        prep.target_ref,
+                        &prep.target_base_sha[..prep.target_base_sha.len().min(8)]
+                    )
+                } else {
+                    format!("冲突文件: {}{squash_note}", prep.conflict_files.join(", "))
                 };
                 let cp = self.store.add_checkpoint(
                     work_item_id,
@@ -4445,6 +4480,9 @@ impl Orchestrator {
                     conflict_files: prep.conflict_files,
                     git_status_summary: prep.git_status_summary,
                     push_default_branch: saved_integration.push_default_branch,
+                    squashed_commit_count: prep.squashed_commit_count,
+                    squashed_commit_subjects: prep.squashed_commit_subjects,
+                    single_commit: saved_integration.squash_commits,
                 };
                 active_integration = Some(saved_integration);
             }
@@ -4628,6 +4666,7 @@ impl Orchestrator {
                         current_fix_loop: latest_item.fix_loop_count.max(0) as u32,
                         auto_resolve_low_risk: pipeline.blocker_policy.auto_resolve_low_risk,
                         fix_summary_limit: general.fix_summary_limit,
+                        squash_commits: pipeline.integration_policy.squash_commits,
                     },
                     integration: stage_integration_ctx,
                 };
@@ -5184,12 +5223,13 @@ impl Orchestrator {
 
                     let blocker = if stage == StageKind::Integrate {
                         let integ = active_integration.as_ref();
-                        synthesize_integrate_reject_blocker(
+                        synthesize_integrate_runtime_blocker(
                             integ.map(|i| i.strategy).unwrap_or(IntegrationStrategy::Rebase),
                             integ
                                 .map(|i| i.target_branch.as_str())
                                 .unwrap_or(&repo.default_branch),
                             attempt,
+                            res.outcome == RunOutcomeKind::TimedOut,
                             &err_msg,
                             res.resume_command.as_deref(),
                         )
@@ -5784,12 +5824,13 @@ impl Orchestrator {
                         );
                         let blocker = if stage == StageKind::Integrate {
                             let integ = active_integration.as_ref();
-                            synthesize_integrate_reject_blocker(
+                            synthesize_integrate_runtime_blocker(
                                 integ.map(|i| i.strategy).unwrap_or(IntegrationStrategy::Rebase),
                                 integ
                                     .map(|i| i.target_branch.as_str())
                                     .unwrap_or(&repo.default_branch),
                                 attempt,
+                                false,
                                 &blocker_reason,
                                 res.resume_command.as_deref(),
                             )
@@ -5947,6 +5988,7 @@ impl Orchestrator {
                                 strategy: IntegrationStrategy::Rebase,
                                 target_branch: repo.default_branch.clone(),
                                 push_default_branch: false,
+                                squash_commits: pipeline.integration_policy.squash_commits,
                                 target_base_sha: None,
                                 had_conflicts: false,
                                 conflict_files: vec![],
@@ -6006,7 +6048,7 @@ impl Orchestrator {
                         }
 
                         // Programmatic Git readiness guard BEFORE touching default_branch
-                        let verified_sha = match verify_worktree_ready_to_land(
+                        let mut verified_sha = match verify_worktree_ready_to_land(
                             &wt_path,
                             integration.target_base_sha.as_deref().unwrap_or(""),
                         )
@@ -6061,6 +6103,48 @@ impl Orchestrator {
                                 return Ok(());
                             }
                         };
+
+                        // Final single-commit safeguard for Rebase integrations: if the Integrate
+                        // Agent added extra commits on top of the target base during verification,
+                        // collapse them into one commit while keeping the verified tree identical.
+                        if integration.squash_commits
+                            && integration.strategy == IntegrationStrategy::Rebase
+                            && let Some(effective_base) = resolve_latest_ancestor_base_sha(
+                                Path::new(&repo.local_repo_path),
+                                &wt_path,
+                                &integration.target_branch,
+                                integration.target_base_sha.as_deref(),
+                                &verified_sha,
+                            )
+                            .await
+                            && let Ok(Some(squashed)) =
+                                squash_branch_commits_onto(&wt_path, &effective_base).await
+                        {
+                            verified_sha = squashed.new_head_sha;
+                            integration.target_base_sha = Some(effective_base);
+                            let short_new = &verified_sha[..verified_sha.len().min(8)];
+                            if let Ok(cp) = self.store.add_checkpoint(
+                                work_item_id,
+                                Some(&run_id),
+                                CheckpointSource::Orchestrator,
+                                CheckpointKind::Milestone,
+                                Some(99),
+                                &format!(
+                                    "落地前已将 {} 个提交自动压缩为单个提交",
+                                    squashed.original_count
+                                ),
+                                Some(&format!(
+                                    "新提交 {short_new}（代码内容与校验通过版本完全一致）"
+                                )),
+                            ) {
+                                self.emit_event(
+                                    "checkpoint_created",
+                                    Some(work_item_id),
+                                    Some(&run_id),
+                                    serde_json::to_value(&cp).unwrap_or(json!({})),
+                                );
+                            }
+                        }
 
                         let sr = self.store.finish_stage_run(
                             &run_id,
@@ -6245,6 +6329,7 @@ impl Orchestrator {
                             push_default_branch: pipeline
                                 .integration_policy
                                 .auto_push_default_branch,
+                            squash_commits: pipeline.integration_policy.squash_commits,
                             target_base_sha: None,
                             had_conflicts: false,
                             conflict_files: vec![],
@@ -6338,6 +6423,7 @@ impl Orchestrator {
                         comment_body: None,
                         review_feedback: None,
                         push_default_branch: false,
+                        squash_commits: None,
                     },
                 )
                 .await
@@ -6995,6 +7081,7 @@ fn synthesize_integrate_prep_blocker(
             strategy.display_label(),
             target_branch
         ),
+        brief: String::new(),
         context: format!("无法在隔离 Worktree 内准备集成操作：{err}"),
         impact: format!("当前改动安全保留在隔离 Worktree 中，未修改默认分支 `{target_branch}`。"),
         resume_target: ResumeTarget::CurrentStageRerun,
@@ -7004,6 +7091,7 @@ fn synthesize_integrate_prep_blocker(
             BlockerOption {
                 id: "opt-rerun-integrate".to_string(),
                 label: "方案 A：人工修正后重跑合入校验".to_string(),
+                effect: String::new(),
                 description: "在 Worktree 或主仓修正 Git 状态后，重新执行 Rebase/Merge 与 Agent 校验。"
                     .to_string(),
                 pros: vec!["不丢失已完成代码，原地续跑校验".to_string()],
@@ -7014,6 +7102,7 @@ fn synthesize_integrate_prep_blocker(
             BlockerOption {
                 id: "opt-back-to-implement".to_string(),
                 label: "方案 B：打回 Implement 阶段修复".to_string(),
+                effect: String::new(),
                 description: "中止进行中的集成状态，带失败信息回到 Implement → Verify 阶段重新整理提交。"
                     .to_string(),
                 pros: vec!["由编码 Agent 自动整理代码与提交".to_string()],
@@ -7024,10 +7113,139 @@ fn synthesize_integrate_prep_blocker(
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
                 label: "方案 C：放弃本次合入，返回待审批交付".to_string(),
+                effect: String::new(),
                 description: "恢复 Worktree 到合并前状态，回到审批交付面板选择 PR 或本地归档。"
                     .to_string(),
                 pros: vec!["零风险回退到其他交付方式".to_string()],
                 cons: vec!["尚未合并到默认分支".to_string()],
+                effort: EffortRiskLevel::Low,
+                risk: EffortRiskLevel::Low,
+            },
+        ],
+        allow_custom_input: true,
+    }
+}
+
+/// Picks the newest ancestor of `head_sha` among `recorded_base_sha` and the repository's
+/// default branch refs so post-verification squashing never absorbs upstream commits if the
+/// Integrate Agent rebased onto a newer default branch tip.
+async fn resolve_latest_ancestor_base_sha(
+    local_repo: &Path,
+    wt_path: &Path,
+    default_branch: &str,
+    recorded_base_sha: Option<&str>,
+    head_sha: &str,
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(sha) = recorded_base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(sha.to_string());
+    }
+    for ref_name in existing_default_branch_refs(local_repo, default_branch).await {
+        let out = tokio::process::Command::new("git")
+            .args(["rev-parse", "--verify", &ref_name])
+            .current_dir(local_repo)
+            .output()
+            .await
+            .ok();
+        if let Some(out) = out
+            && out.status.success()
+        {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !sha.is_empty() && sha != head_sha && !candidates.contains(&sha) {
+                candidates.push(sha);
+            }
+        }
+    }
+
+    let mut best: Option<String> = None;
+    for cand in candidates {
+        if !is_ancestor(wt_path, &cand, head_sha).await {
+            continue;
+        }
+        match &best {
+            None => best = Some(cand),
+            Some(prev) => {
+                if is_ancestor(wt_path, prev, &cand).await {
+                    best = Some(cand);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn synthesize_integrate_runtime_blocker(
+    strategy: IntegrationStrategy,
+    target_branch: &str,
+    attempt: i32,
+    timed_out: bool,
+    detail: &str,
+    resume_cmd: Option<&str>,
+) -> BlockerSpec {
+    let terminal_hint = resume_cmd
+        .map(|c| format!("\n终端接管命令：{c}"))
+        .unwrap_or_default();
+    let title = if timed_out {
+        format!(
+            "{} 合入校验执行超时，已暂停（未修改 {target_branch}）",
+            strategy.display_label()
+        )
+    } else {
+        format!(
+            "{} 合入校验执行异常，已暂停（未修改 {target_branch}）",
+            strategy.display_label()
+        )
+    };
+    BlockerSpec {
+        id: format!("blk-integrate-ops-runtime-{attempt}"),
+        category: BlockerCategory::Environment,
+        severity: BlockerSeverity::Blocking,
+        title,
+        brief: String::new(),
+        context: format!("{detail}{terminal_hint}"),
+        impact: format!(
+            "改动保留在隔离 Worktree 内，默认分支 `{target_branch}` 完全未受污染。本次暂停由超时或运行异常引起，并非代码校验不通过。"
+        ),
+        resume_target: ResumeTarget::CurrentStageRerun,
+        recommended_option_id: Some("opt-rerun-integrate".to_string()),
+        recommendation_reason: Some(
+            "本次暂停由校验执行超时或运行异常引起，并非代码逻辑被拒。优先直接重跑合入校验（必要时可先在配置页调高 Integrate 超时时间），避免无谓打回编码阶段。"
+                .to_string(),
+        ),
+        options: vec![
+            BlockerOption {
+                id: "opt-rerun-integrate".to_string(),
+                label: "方案 A：直接重跑合入校验".to_string(),
+                effect: String::new(),
+                description: "保留当前隔离 Worktree 状态（可先在配置页调高超时或切换模型），直接重新执行合入检查校验并在通过后落地默认分支。"
+                    .to_string(),
+                pros: vec![
+                    "避免无谓打回编码阶段与重复产生提交".to_string(),
+                    "最快完成校验并直接落地默认分支".to_string(),
+                ],
+                cons: vec!["若超时预算仍不足可能再次超时".to_string()],
+                effort: EffortRiskLevel::Low,
+                risk: EffortRiskLevel::Low,
+            },
+            BlockerOption {
+                id: "opt-back-to-implement".to_string(),
+                label: "方案 B：带着异常信息打回 Implement 修复".to_string(),
+                effect: String::new(),
+                description: "安全中止未完成的 rebase/merge（如有），退回 Implement 阶段重新整理并重跑 Verify。"
+                    .to_string(),
+                pros: vec!["适合确认需要改代码才能解决的场景".to_string()],
+                cons: vec!["需要重跑一整轮编码与验证".to_string()],
+                effort: EffortRiskLevel::Medium,
+                risk: EffortRiskLevel::Low,
+            },
+            BlockerOption {
+                id: "opt-back-to-approval".to_string(),
+                label: "方案 C：放弃本次合入，返回待审批交付".to_string(),
+                effect: String::new(),
+                description: "中止未完成的 rebase/merge 并返回待审批交付状态，可改用 PR 或仅本地归档。"
+                    .to_string(),
+                pros: vec!["立即恢复待交付面板，不影响现有分支".to_string()],
+                cons: vec!["尚未合入默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
             },
@@ -7055,6 +7273,7 @@ fn synthesize_integrate_reject_blocker(
             strategy.display_label(),
             target_branch
         ),
+        brief: String::new(),
         context: format!("{detail}{terminal_hint}"),
         impact: format!(
             "改动保留在隔离 Worktree 内，默认分支 `{target_branch}` 完全未受污染。你可以一键打回编码阶段自动修复，或在 Worktree 手动修正后重跑校验。"
@@ -7069,6 +7288,7 @@ fn synthesize_integrate_reject_blocker(
             BlockerOption {
                 id: "opt-back-to-implement".to_string(),
                 label: "方案 A：一键带着校验失败原因打回 Implement 修复".to_string(),
+                effect: String::new(),
                 description: "安全中止未完成的 rebase/merge（如有），将上述校验失败细节注入 Implement 阶段自动修复并重跑 Verify。"
                     .to_string(),
                 pros: vec![
@@ -7082,6 +7302,7 @@ fn synthesize_integrate_reject_blocker(
             BlockerOption {
                 id: "opt-rerun-integrate".to_string(),
                 label: "方案 B：人工修正后重跑合入校验".to_string(),
+                effect: String::new(),
                 description: "在隔离 Worktree 内手工解决冲突或修复问题并提交后，立即重跑合入校验 Agent。"
                     .to_string(),
                 pros: vec!["最快完成最终校验并直接落地默认分支".to_string()],
@@ -7092,6 +7313,7 @@ fn synthesize_integrate_reject_blocker(
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
                 label: "方案 C：放弃本次合入，返回待审批交付".to_string(),
+                effect: String::new(),
                 description: "中止未完成的 rebase/merge 并返回待审批交付状态，可改用 PR 或仅本地归档。"
                     .to_string(),
                 pros: vec!["立即恢复待交付面板，不影响现有分支".to_string()],
@@ -7115,6 +7337,7 @@ fn synthesize_integrate_land_dirty_blocker(
         category: BlockerCategory::Environment,
         severity: BlockerSeverity::Blocking,
         title: format!("主仓 `{target_branch}` 存在冲突改动或进行中的 Git 操作，已暂停落地"),
+        brief: String::new(),
         context: format!(
             "隔离 Worktree 的集成与 Agent 检查校验已全部通过（已验证提交 `{short_sha}`）。FlowBench 已自动跳过不重叠的脏文件并尝试安全合并，但主仓 `{local_repo_path}` 检出 `{target_branch}` 且存在以下无法自动安全合入的冲突项：\n{dirty_summary}"
         ),
@@ -7126,6 +7349,7 @@ fn synthesize_integrate_land_dirty_blocker(
             BlockerOption {
                 id: "opt-retry-land".to_string(),
                 label: "方案 A：我已处理主仓冲突项，立即落地到默认分支".to_string(),
+                effect: String::new(),
                 description: format!("直接将已校验提交 {short_sha} 落地到本地 `{target_branch}`。"),
                 pros: vec!["复用已完成校验结果，无需重跑 Agent".to_string()],
                 cons: vec!["需先在主仓处理上述冲突文件或 Git 状态".to_string()],
@@ -7135,6 +7359,7 @@ fn synthesize_integrate_land_dirty_blocker(
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
                 label: "方案 B：暂不落地，返回待审批交付".to_string(),
+                effect: String::new(),
                 description: "保留 Worktree 中已校验的提交，返回审批交付页稍后处理。".to_string(),
                 pros: vec!["不打断主仓当前开发工作".to_string()],
                 cons: vec!["尚未更新主仓默认分支".to_string()],
@@ -7162,6 +7387,7 @@ fn synthesize_integrate_branch_moved_blocker(
             "默认分支 `{target_branch}` 持续推进至 {short_default}（已达自动重新 {} 上限 {retries_used}/{max_retries}）",
             strategy.display_label()
         ),
+        brief: String::new(),
         context: format!(
             "FlowBench 已连续自动重新 {} 并校验 {retries_used}/{max_retries} 次，但期间本地默认分支 `{target_branch}` 仍推进到新提交 `{short_default}`，因此无法直接 fast-forward。",
             strategy.display_label()
@@ -7174,6 +7400,7 @@ fn synthesize_integrate_branch_moved_blocker(
             BlockerOption {
                 id: "opt-rerun-integrate".to_string(),
                 label: format!("方案 A：基于最新 `{target_branch}` 重新 {} 并校验", strategy.display_label()),
+                effect: String::new(),
                 description: "以当前最新的默认分支为基线重新执行集成与 Agent 检查校验（重置自动重试计数）。".to_string(),
                 pros: vec!["确保与最新主干提交完全兼容".to_string()],
                 cons: vec!["需重新执行一次校验阶段".to_string()],
@@ -7183,6 +7410,7 @@ fn synthesize_integrate_branch_moved_blocker(
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
                 label: "方案 B：取消本次合入，返回待审批交付".to_string(),
+                effect: String::new(),
                 description: "保持当前 Worktree 不动，返回审批交付面板。".to_string(),
                 pros: vec!["可先手工检查主干新提交或改提 PR".to_string()],
                 cons: vec!["尚未合入默认分支".to_string()],
@@ -7226,6 +7454,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
             "自动重新 {} 到 `{target_branch}` ({short_base}) 时遇到真实冲突，已暂停",
             strategy.display_label()
         ),
+        brief: String::new(),
         context: format!(
             "由于默认分支 `{target_branch}` 在校验期间推进至 `{short_base}`，FlowBench 在第 {retry_idx}/{max_retries} 次自动重新 {} 时在隔离 Worktree 中遇到以下真实合并冲突：\n{files_str}{status_note}",
             strategy.display_label()
@@ -7238,6 +7467,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
             BlockerOption {
                 id: "opt-rerun-integrate".to_string(),
                 label: "方案 A：交由 Agent 自动解决冲突并校验落地".to_string(),
+                effect: String::new(),
                 description: "由合入校验 Agent 在隔离 Worktree 内解决上述冲突、完成 rebase/merge 并实跑构建与测试，通过后自动落地默认分支。".to_string(),
                 pros: vec![
                     "全自动消解冲突并执行完整回归校验".to_string(),
@@ -7250,6 +7480,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
             BlockerOption {
                 id: "opt-back-to-implement".to_string(),
                 label: "方案 B：中止本次合入，打回 Implement 阶段重新整理".to_string(),
+                effect: String::new(),
                 description: "中止进行中的 rebase/merge，退回 Implement → Verify 重新基于最新代码整理实现。".to_string(),
                 pros: vec!["适合新主干提交与当前方案存在较大结构冲突的场景".to_string()],
                 cons: vec!["需重跑一轮编码与验证".to_string()],
@@ -7259,6 +7490,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
                 label: "方案 C：放弃本次合入，返回待审批交付".to_string(),
+                effect: String::new(),
                 description: "中止进行中的 rebase/merge，保留原分支并返回审批交付面板。".to_string(),
                 pros: vec!["零风险回退，可改为推送 PR 或稍后处理".to_string()],
                 cons: vec!["尚未合入默认分支".to_string()],
@@ -7281,6 +7513,7 @@ fn synthesize_integrate_push_failed_blocker(
         category: BlockerCategory::Environment,
         severity: BlockerSeverity::Blocking,
         title: format!("已合入本地 `{target_branch}` ({short_sha})，但推送远端失败"),
+        brief: String::new(),
         context: format!("本地 `{target_branch}` 已成功 fast-forward 到 `{short_sha}`，执行 `git push origin {target_branch}` 失败：\n{push_error}"),
         impact: "本地默认分支已完整更新且校验通过，仅远端同步未完成。".to_string(),
         resume_target: ResumeTarget::CurrentStageRerun,
@@ -7290,6 +7523,7 @@ fn synthesize_integrate_push_failed_blocker(
             BlockerOption {
                 id: "opt-retry-push".to_string(),
                 label: format!("方案 A：重试推送 `{target_branch}` 到 origin"),
+                effect: String::new(),
                 description: format!("不重跑校验，直接重试 `git push origin {target_branch}`。"),
                 pros: vec!["秒级完成远端同步".to_string()],
                 cons: vec!["需确保网络、凭据或分支保护权限正常".to_string()],
@@ -7299,6 +7533,7 @@ fn synthesize_integrate_push_failed_blocker(
             BlockerOption {
                 id: "opt-complete-local-only".to_string(),
                 label: "方案 B：保持仅本地合入并标记任务完成".to_string(),
+                effect: String::new(),
                 description: format!("保留本地 `{target_branch}` 合入结果，后续由你自行决定推送时机。"),
                 pros: vec!["立即完结任务，完全自主控制远端推送".to_string()],
                 cons: vec!["远端 origin 暂未更新".to_string()],
@@ -7316,6 +7551,7 @@ fn synthesize_prepare_blocker(local_repo_path: &str, err: &anyhow::Error) -> Blo
         category: BlockerCategory::Environment,
         severity: BlockerSeverity::Blocking,
         title: "Git Worktree 初始化失败，需确认本地仓库与分支状态".to_string(),
+        brief: String::new(),
         context: format!("尝试在 {local_repo_path} 创建隔离 Worktree 失败: {err}"),
         impact: "在隔离工作区就绪前，所有后续分析与编码阶段已安全暂停。".to_string(),
         resume_target: ResumeTarget::CurrentStageRerun,
@@ -7327,6 +7563,7 @@ fn synthesize_prepare_blocker(local_repo_path: &str, err: &anyhow::Error) -> Blo
             BlockerOption {
                 id: "opt-retry".to_string(),
                 label: "方案 A：修复本地 Git 状态后重试初始化".to_string(),
+                effect: String::new(),
                 description: "确认仓库路径可读且默认分支存在后，重新执行 Preparing 阶段。"
                     .to_string(),
                 pros: vec!["完整恢复标准隔离流水线".to_string()],
@@ -7337,6 +7574,7 @@ fn synthesize_prepare_blocker(local_repo_path: &str, err: &anyhow::Error) -> Blo
             BlockerOption {
                 id: "opt-manual".to_string(),
                 label: "方案 B：手动创建 Worktree 后再继续".to_string(),
+                effect: String::new(),
                 description: "在终端手动执行 git worktree add，然后在下方输入自定义说明恢复。"
                     .to_string(),
                 pros: vec!["可应对特殊 submodule 或自定义远程配置".to_string()],
@@ -7362,6 +7600,7 @@ fn synthesize_runtime_blocker(
         category: BlockerCategory::Environment,
         severity: BlockerSeverity::Blocking,
         title: format!("{} 阶段执行异常，需要决策恢复方式", stage.display_name()),
+        brief: String::new(),
         context: format!("{reason}\n{terminal_hint}"),
         impact: "已立即暂停当前 Issue 的后续阶段，避免基于不完整产物继续编码。".to_string(),
         resume_target: ResumeTarget::CurrentStageRerun,
@@ -7373,6 +7612,7 @@ fn synthesize_runtime_blocker(
             BlockerOption {
                 id: "opt-rerun".to_string(),
                 label: "方案 A：带补充提示重新执行当前阶段".to_string(),
+                effect: String::new(),
                 description: "使用当前配置（或已在配置页调整更高超时/模型）重跑本阶段。"
                     .to_string(),
                 pros: vec!["自动续跑，无需手工介入代码".to_string()],
@@ -7383,6 +7623,7 @@ fn synthesize_runtime_blocker(
             BlockerOption {
                 id: "opt-takeover".to_string(),
                 label: "方案 B：终端接管修复后跳至下一阶段".to_string(),
+                effect: String::new(),
                 description: format!("在终端完成排障后选择“进入下一阶段”。{terminal_hint}"),
                 pros: vec!["人类直接把控复杂环境问题，解决最彻底".to_string()],
                 cons: vec!["需要人工终端操作".to_string()],
@@ -7405,6 +7646,7 @@ fn synthesize_approval_gate_blocker(stage: StageKind, output: &Value) -> Blocker
         category: BlockerCategory::Architecture,
         severity: BlockerSeverity::ConfirmationRequired,
         title: format!("{} 阶段人工审批门禁确认", stage.display_name()),
+        brief: String::new(),
         context: summary.to_string(),
         impact: "该阶段启用了人工审批门禁，确认后自动推进下一阶段。".to_string(),
         resume_target: ResumeTarget::NextStageWithDecision,
@@ -7414,6 +7656,7 @@ fn synthesize_approval_gate_blocker(stage: StageKind, output: &Value) -> Blocker
             BlockerOption {
                 id: "opt-approve".to_string(),
                 label: "方案 A：批准产物，继续下一阶段".to_string(),
+                effect: String::new(),
                 description: "保留当前阶段结论并立即推进流水线。".to_string(),
                 pros: vec!["无需重跑，直接推进".to_string()],
                 cons: vec!["需确认当前产物符合预期".to_string()],
@@ -7423,6 +7666,7 @@ fn synthesize_approval_gate_blocker(stage: StageKind, output: &Value) -> Blocker
             BlockerOption {
                 id: "opt-revise".to_string(),
                 label: "方案 B：按补充意见重跑当前阶段".to_string(),
+                effect: String::new(),
                 description: "在下方输入修改意见，并选择“重跑当前阶段”。".to_string(),
                 pros: vec!["可在进入编码前先修正设计偏差".to_string()],
                 cons: vec!["额外消耗一次阶段运行时间".to_string()],
@@ -7444,6 +7688,7 @@ fn synthesize_max_fix_loop_blocker(
         category: BlockerCategory::VerificationFailure,
         severity: BlockerSeverity::Blocking,
         title: format!("已达到最大自动修复次数 ({max_loops}) 仍未通过验证"),
+        brief: String::new(),
         context: format!(
             "验证阶段结论：{verify_summary}\n{}",
             resume_cmd
@@ -7460,6 +7705,7 @@ fn synthesize_max_fix_loop_blocker(
             BlockerOption {
                 id: "opt-guide-fix".to_string(),
                 label: "方案 A：补充排障指导并重新编码验证".to_string(),
+                effect: String::new(),
                 description: "在下方补充关键提示，提交后重新执行修复与验证。".to_string(),
                 pros: vec!["保持全自动流水线验证闭环".to_string()],
                 cons: vec!["需额外一轮 Implement + Verify 耗时".to_string()],
@@ -7469,6 +7715,7 @@ fn synthesize_max_fix_loop_blocker(
             BlockerOption {
                 id: "opt-proceed-approval".to_string(),
                 label: "方案 B：保留当前改动直接进入待审批交付".to_string(),
+                effect: String::new(),
                 description: "选择“进入下一阶段”，将当前改动交由人工在 Diff 面板审阅处理。"
                     .to_string(),
                 pros: vec!["立即可审阅并手工收尾".to_string()],

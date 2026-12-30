@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { AgentTranscript } from '../../src/components/AgentTranscript';
 import { BlockerDecisionPanel } from '../../src/components/BlockerDecisionPanel';
 import { DiffViewer } from '../../src/components/DiffViewer';
 import { ImagePreviewModal } from '../../src/components/ImagePreviewModal';
 import { ProxyConfigEditor } from '../../src/components/ProxyConfigEditor';
 import { ResumeActions } from '../../src/components/ResumeActions';
-import { StreamLogViewer } from '../../src/components/StreamLogViewer';
+import { StageDots } from '../../src/components/StageDots';
 import { ToastProvider } from '../../src/components/ToastProvider';
 import { SAMPLE_BLOCKER } from '../fixtures/workbench';
 import type { DecisionBlocker } from '../../src/types';
@@ -26,13 +27,24 @@ describe('Workbench Components', () => {
 
     expect(screen.getByRole('radio', { name: '方案 A：保持 30s 总超时' })).toBeChecked();
     expect(screen.getByText('推荐')).toBeInTheDocument();
-    expect(screen.getByText('100% 向后兼容')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '采纳推荐并继续' })).toBeEnabled();
 
-    // Other options stay collapsed until compared or picked
-    expect(screen.queryByText('可能破坏公共配置结构体')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '对比全部优缺点' }));
+    // Only what is needed to decide shows at first
+    expect(screen.getByText(SAMPLE_BLOCKER.brief!)).toBeInTheDocument();
+    expect(screen.getByText('慢网络下更容易成功，但要新增配置项')).toBeInTheDocument();
+    expect(screen.queryByText(SAMPLE_BLOCKER.context)).not.toBeInTheDocument();
+    expect(screen.queryByText('100% 向后兼容')).not.toBeInTheDocument();
+    expect(screen.queryByText('改动面最小且向后兼容')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '技术依据' }));
+    expect(screen.getByText(SAMPLE_BLOCKER.context)).toBeInTheDocument();
+    expect(screen.getByText('影响：影响外部调用方 SLA')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '方案详情' }));
+    expect(screen.getByText('100% 向后兼容')).toBeInTheDocument();
     expect(screen.getByText('可能破坏公共配置结构体')).toBeInTheDocument();
+    expect(screen.getByText('新增 ClientConfig 重试配置')).toBeInTheDocument();
+    expect(screen.getByText('改动面最小且向后兼容')).toBeInTheDocument();
 
     // Select Option B and add custom instruction
     await user.click(screen.getByRole('radio', { name: '方案 B：扩展为 60s 可配置窗口' }));
@@ -51,6 +63,31 @@ describe('Workbench Components', () => {
       ],
       resume_target_override: undefined,
     });
+  });
+
+  it('falls back to the evidence and descriptions of blockers recorded without a summary', async () => {
+    const user = userEvent.setup();
+    render(
+      <BlockerDecisionPanel
+        blockers={[
+          {
+            ...SAMPLE_BLOCKER,
+            brief: '',
+            context: '`src/retry.rs` 有总超时上限',
+            options: SAMPLE_BLOCKER.options.map((o) => ({ ...o, effect: undefined })),
+          },
+        ]}
+        isSubmitting={false}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('src/retry.rs').tagName).toBe('CODE');
+    expect(screen.queryByRole('button', { name: '技术依据' })).not.toBeInTheDocument();
+    expect(screen.getByText('在 30s 预算内执行截断指数退避')).toHaveClass('line-clamp-2');
+
+    await user.click(screen.getByRole('button', { name: '方案详情' }));
+    expect(screen.getByText('在 30s 预算内执行截断指数退避')).not.toHaveClass('line-clamp-2');
   });
 
   it('copies terminal resume command from ResumeActions', async () => {
@@ -103,7 +140,7 @@ describe('Workbench Components', () => {
     expect(onChange).toHaveBeenLastCalledWith({ mode: 'direct', http_proxy: '' });
   });
 
-  it('filters files interactively in DiffViewer and filters events in StreamLogViewer', async () => {
+  it('filters files interactively in DiffViewer', async () => {
     const user = userEvent.setup();
 
     render(
@@ -131,28 +168,6 @@ describe('Workbench Components', () => {
             ].join('\n'),
           }}
         />
-        <StreamLogViewer
-          logs={{
-            run_id: 'run-1',
-            stderr: '',
-            raw_stdout_tail: '',
-            events: [
-              {
-                timestamp: '2026-12-28T10:00:01Z',
-                kind: 'step',
-                title: 'Running cargo check',
-                detail: 'workspace clean',
-              },
-              {
-                timestamp: '2026-12-28T10:00:05Z',
-                kind: 'tool',
-                title: 'Edited DashboardPage.tsx',
-                detail: null,
-              },
-            ],
-          }}
-          liveEvents={[]}
-        />
       </ToastProvider>,
     );
 
@@ -167,12 +182,51 @@ describe('Workbench Components', () => {
     // Filter back to all files
     await user.selectOptions(screen.getByLabelText('查看文件'), '');
     expect(screen.getByText('+export const alpha = 1;')).toBeInTheDocument();
+  });
 
-    // Filter StreamLogViewer events
-    const logSearch = screen.getByLabelText('筛选日志');
-    await user.type(logSearch, 'DashboardPage');
-    expect(screen.queryByText('Running cargo check')).not.toBeInTheDocument();
-    expect(screen.getByText('Edited DashboardPage.tsx')).toBeInTheDocument();
+  it('shows what the agent says, with tool calls folded and raw events hidden', async () => {
+    const user = userEvent.setup();
+    const raw = (second: number, value: unknown) => ({
+      timestamp: `2026-12-28T10:00:0${second}Z`,
+      kind: 'event',
+      title: 'RAW_EVENT_TITLE',
+      detail: 'RAW_EVENT_DETAIL',
+      raw: value,
+    });
+    const logs = {
+      run_id: 'run-1',
+      stderr: '',
+      raw_stdout_tail: 'RAW_STDOUT',
+      events: [
+        raw(1, { type: 'assistant', message: { content: [{ type: 'text', text: '已**定位**问题' }] } }),
+        raw(2, {
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'cargo check', description: '检查编译' } },
+            ],
+          },
+        }),
+      ],
+    };
+    const view = (running: boolean) => (
+      <ToastProvider>
+        <AgentTranscript logs={logs} liveEvents={[]} running={running} />
+      </ToastProvider>
+    );
+    const { rerender } = render(view(true));
+
+    expect(screen.getByText('定位').tagName).toBe('STRONG');
+    expect(screen.queryByText(/RAW_/)).not.toBeInTheDocument();
+    // The step in progress is named; its command stays folded.
+    expect(screen.getByText('检查编译')).toBeInTheDocument();
+    expect(screen.queryByText('cargo check')).not.toBeInTheDocument();
+
+    rerender(view(false));
+    expect(screen.queryByText('检查编译')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '运行 1 条命令' }));
+    await user.click(screen.getByRole('button', { name: '检查编译' }));
+    expect(screen.getByText('cargo check')).toBeInTheDocument();
   });
 
   it('supports deferring missing_info blockers to waiting_external with optional GitHub comment', async () => {
@@ -307,5 +361,55 @@ describe('Workbench Components', () => {
     } finally {
       globalThis.ResizeObserver = OriginalRO;
     }
+  });
+
+  it('names the hovered stage and its time in StageDots', async () => {
+    const user = userEvent.setup();
+    const { container, rerender } = render(
+      <StageDots
+        item={{
+          status: 'implementing',
+          current_stage: 'implement',
+          stage_timings: [
+            { stage: 'analysis', runs: 1, finished_ms: 95_000 },
+            {
+              stage: 'implement',
+              runs: 2,
+              finished_ms: 60_000,
+              running_since: new Date(Date.now() - 3_600_000).toISOString(),
+            },
+          ],
+        }}
+      />,
+    );
+    const segment = (stage: string) => container.querySelector(`[data-stage="${stage}"]`)!;
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    await user.hover(segment('analysis'));
+    expect(screen.getByRole('tooltip')).toHaveTextContent('分诊分析完成耗时 1 分 35 秒');
+
+    // Earlier runs and the one in progress add up.
+    await user.hover(segment('implement'));
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      '编码实现进行中耗时 1 小时 1 分（共 2 次）',
+    );
+
+    await user.hover(segment('verify'));
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/^验证审查未开始$/);
+    await user.unhover(segment('verify'));
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(segment('integrate')).toBeNull();
+
+    rerender(
+      <StageDots
+        item={{
+          status: 'completed',
+          current_stage: 'deliver',
+          stage_timings: [{ stage: 'integrate', runs: 1, finished_ms: 8_000 }],
+        }}
+      />,
+    );
+    await user.hover(segment('integrate'));
+    expect(screen.getByRole('tooltip')).toHaveTextContent('合入校验完成耗时 8 秒');
   });
 });

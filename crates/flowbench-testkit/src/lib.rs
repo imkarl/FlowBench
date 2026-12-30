@@ -341,6 +341,9 @@ case "$1 $2" in
     grep -q '"ok": *false' "{d}/replace" || {{
       sed "s/\"value\":\"$find\"/\"value\":\"$to\"/" "{d}/cells-$range" > "{d}/next"
       mv "{d}/next" "{d}/cells-$range"
+      sed "s/\"at\":\"$range\",\"value\":\"$find\"/\"at\":\"$range\",\"value\":\"$to\"/" "{d}/cells" > "{d}/next"
+      mv "{d}/next" "{d}/cells"
+      if [ -f "{d}/cells-after-replace" ]; then mv "{d}/cells-after-replace" "{d}/cells"; fi
     }}
     reply "{d}/replace" ;;
   "sheets +sheet-info") reply "{d}/info" ;;
@@ -357,7 +360,9 @@ esac
         }
 
         /// Replaces a response: `status`, `workbook`, `cells`, `cells-<range>`, `info`, `floats`,
-        /// `download`, or `replace`. Replacing works on `cells-<range>` of the single cell.
+        /// `download`, or `replace`. Replacing works on `cells-<range>` of the single cell
+        /// and on cells of `cells` marked with `"at":"<range>"`; `cells-after-replace` then takes the
+        /// place of `cells`, as if others had edited the sheet at that moment.
         pub fn set(&self, name: &str, json: &str) {
             fs::write(self.dir.join(name), json).unwrap();
         }

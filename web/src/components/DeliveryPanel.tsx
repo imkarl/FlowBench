@@ -89,6 +89,9 @@ export function DeliveryPanel({ detail, isSubmitting, onDeliver }: DeliveryPanel
   const [picked, setPicked] = useState<Method | null>(null);
   const [strategy, setStrategy] = useState<'rebase' | 'merge'>('rebase');
   const [pushAfter, setPushAfter] = useState(false);
+  const [squashCommits, setSquashCommits] = useState(
+    repository?.pipeline_override?.integration_policy?.squash_commits ?? true,
+  );
   const [draftPr, setDraftPr] = useState(true);
   // null = untouched, so a draft that arrives later still shows up.
   const [prTitle, setPrTitle] = useState<string | null>(null);
@@ -165,6 +168,7 @@ export function DeliveryPanel({ detail, isSubmitting, onDeliver }: DeliveryPanel
       payload: {
         action: strategy === 'rebase' ? 'rebase_to_default' : 'merge_to_default',
         push_default_branch: pushAfter,
+        squash_commits: squashCommits,
       },
     },
     push_default: {
@@ -232,6 +236,15 @@ export function DeliveryPanel({ detail, isSubmitting, onDeliver }: DeliveryPanel
                 <option value="merge">Merge（保留合并提交）</option>
               </select>
             </Field>
+            <label className="flex items-center gap-2 text-[13px]">
+              <input
+                type="checkbox"
+                checked={squashCommits}
+                onChange={(e) => setSquashCommits(e.target.checked)}
+                className="h-4 w-4"
+              />
+              合入前压缩为单个提交
+            </label>
             <label className="flex items-center gap-2 text-[13px]">
               <input
                 type="checkbox"

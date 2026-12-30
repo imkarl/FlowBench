@@ -90,6 +90,7 @@ fn pause_resume_cancel_and_decision_guards_work() {
                 category: BlockerCategory::Ambiguity,
                 severity: BlockerSeverity::Blocking,
                 title: "Choose retry bound".to_string(),
+                brief: "How long may retries take?".to_string(),
                 context: "Ambiguous".to_string(),
                 impact: "SLA".to_string(),
                 resume_target: ResumeTarget::NextStageWithDecision,
@@ -98,6 +99,7 @@ fn pause_resume_cancel_and_decision_guards_work() {
                 options: vec![BlockerOption {
                     id: "opt-a".to_string(),
                     label: "Option A".to_string(),
+                    effect: "Fails after 30s, as today".to_string(),
                     description: "Keep 30s".to_string(),
                     pros: vec!["Safe".to_string()],
                     cons: vec!["Short".to_string()],
@@ -109,6 +111,8 @@ fn pause_resume_cancel_and_decision_guards_work() {
         )
         .unwrap();
     assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].brief, "How long may retries take?");
+    assert_eq!(blockers[0].options[0].effect, "Fails after 30s, as today");
     assert_eq!(
         store.get_work_item(&item1.id).unwrap().open_blocker_count,
         1
@@ -334,6 +338,7 @@ fn migrates_legacy_integration_table_and_tracks_workspace_cleanup() {
         strategy: IntegrationStrategy::Rebase,
         target_branch: "main".to_string(),
         push_default_branch: false,
+        squash_commits: true,
         target_base_sha: Some("aaa".to_string()),
         had_conflicts: false,
         conflict_files: vec![],
@@ -349,11 +354,17 @@ fn migrates_legacy_integration_table_and_tracks_workspace_cleanup() {
         .unwrap();
 
     let loaded = store.get_work_item_integration(&item.id).unwrap().unwrap();
+    assert!(loaded.squash_commits);
     assert!(loaded.cleaned_at.is_some());
     assert_eq!(
         loaded.cleanup_summary.as_deref(),
         Some("已清理 Worktree 与分支")
     );
+
+    let mut no_squash = loaded;
+    no_squash.squash_commits = false;
+    store.upsert_work_item_integration(&no_squash).unwrap();
+    assert!(!store.get_work_item_integration(&item.id).unwrap().unwrap().squash_commits);
 
     let cleared = store
         .clear_work_item_workspace_refs(&item.id, true, true, Some("已完成并自动清理"))
@@ -655,6 +666,7 @@ fn waiting_external_dismisses_open_blockers_survives_resume_all_and_resumes_indi
                 category: BlockerCategory::MissingInfo,
                 severity: BlockerSeverity::Blocking,
                 title: "等待 QA 复测".to_string(),
+                brief: String::new(),
                 context: "缺少新包日志".to_string(),
                 impact: "无法定性".to_string(),
                 resume_target: ResumeTarget::CurrentStageRerun,
@@ -1097,4 +1109,96 @@ fn agent_cooldowns_and_waiting_quota_lifecycle_persist_cleanly() {
         .unwrap();
     assert_eq!(pruned, 2);
     assert!(store.list_active_agent_cooldowns(now).unwrap().is_empty());
+}
+
+#[test]
+fn migrates_legacy_blockers_without_a_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-blockers.sqlite");
+    let item_id = {
+        let store = Store::open(&db_path).unwrap();
+        let repo = sample_repo(&store);
+        upsert_issue(&store, &repo.id, 88).id
+    };
+    {
+        // Simulate a DB from before the brief column, holding an option without an effect
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("ALTER TABLE decision_blockers DROP COLUMN brief", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO decision_blockers (
+                id, work_item_id, stage, local_key, category, severity, title, context, impact,
+                options_json, created_at
+             ) VALUES ('b1', ?1, 'analysis', 'blk-1', 'ambiguity', 'blocking', 'Old', 'Evidence', '',
+                '[{\"id\":\"opt-a\",\"label\":\"A\",\"description\":\"Keep\"}]', '2026-12-01T00:00:00Z')",
+            [&item_id],
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        let store = Store::open(&db_path).unwrap();
+        let blockers = store.list_blockers(&item_id, true).unwrap();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].brief, "");
+        assert_eq!(blockers[0].context, "Evidence");
+        assert_eq!(blockers[0].options[0].effect, "");
+        assert_eq!(blockers[0].options[0].description, "Keep");
+    }
+}
+
+#[test]
+fn stage_timings_add_up_all_runs_of_a_stage_per_work_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("timings.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    let repo = sample_repo(&store);
+    let item = upsert_issue(&store, &repo.id, 1);
+    let other = upsert_issue(&store, &repo.id, 2);
+    let idle = upsert_issue(&store, &repo.id, 3);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let add_run = |id: &str, work_item_id: &str, stage, attempt, start: &str, end: Option<&str>| {
+        store
+            .create_stage_run(NewStageRun {
+                id: id.to_string(),
+                work_item_id: work_item_id.to_string(),
+                stage,
+                attempt,
+                agent_kind: AgentKind::Claude,
+                model: None,
+                thinking_level: ThinkingLevel::High,
+                permission_mode: PermissionMode::ReadOnly,
+                cli_command_redacted: "claude".to_string(),
+                artifact_dir: "/tmp/art".to_string(),
+            })
+            .unwrap();
+        conn.execute(
+            "UPDATE stage_runs SET started_at = ?2, finished_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, start, end],
+        )
+        .unwrap();
+    };
+    let (t0, t1) = ("2026-12-28T00:00:00+00:00", "2026-12-28T00:01:30+00:00");
+    let (t2, t3) = ("2026-12-28T00:10:00+00:00", "2026-12-28T00:10:05.500+00:00");
+    let t4 = "2026-12-28T00:20:00+00:00";
+    add_run("a1", &item.id, StageKind::Analysis, 1, t0, Some(t1));
+    add_run("i1", &item.id, StageKind::Implement, 1, t1, Some(t2));
+    add_run("a2", &item.id, StageKind::Analysis, 2, t2, Some(t3));
+    add_run("i2", &item.id, StageKind::Implement, 2, t4, None);
+    add_run("o1", &other.id, StageKind::Analysis, 1, t0, Some(t1));
+
+    let timings = store.list_stage_timings(&[&item.id, &idle.id]).unwrap();
+    assert_eq!(timings.len(), 1, "only requested items that ran");
+    let [analysis, implement] = timings[&item.id].as_slice() else {
+        panic!("expected two stages: {timings:?}");
+    };
+    assert_eq!(analysis.stage, StageKind::Analysis);
+    assert_eq!((analysis.runs, analysis.finished_ms), (2, 95_500));
+    assert!(analysis.running_since.is_none());
+    assert_eq!(implement.stage, StageKind::Implement);
+    assert_eq!((implement.runs, implement.finished_ms), (2, 510_000));
+    assert_eq!(implement.running_since.unwrap().to_rfc3339(), t4);
+
+    assert!(store.list_stage_timings(&[]).unwrap().is_empty());
 }

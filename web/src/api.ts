@@ -333,6 +333,7 @@ export const api = {
       comment_body?: string;
       review_feedback?: string;
       push_default_branch?: boolean;
+      squash_commits?: boolean;
     },
   ) =>
     request<WorkItem>(`/work-items/${encodeURIComponent(id)}/deliver`, {

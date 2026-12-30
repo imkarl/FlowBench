@@ -9,6 +9,7 @@ import {
   CirclePlay,
   FolderGit2,
   Inbox,
+  ListFilter,
   Plus,
   Search,
   Table2,
@@ -17,7 +18,9 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { api } from '../api';
+import { ActiveTaskControls } from '../components/ActiveTaskControls';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { DecisionDialog } from '../components/DecisionDialog';
 import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { Menu } from '../components/Menu';
 import { useNewTask } from '../components/newTaskContext';
@@ -29,6 +32,14 @@ import { useToast } from '../components/ToastProvider';
 import { EmptyState, Skeleton, Tabs } from '../components/ui';
 import { useWorkItemActions } from '../hooks/useWorkItemActions';
 import { canArchiveWorkItem, formatWorkItemRef, type WorkItem } from '../types';
+import {
+  FILTER_PARAMS,
+  filterActiveTasks,
+  hasActiveFilters,
+  parseActiveFilters,
+  parseActiveSort,
+  sortActiveTasks,
+} from '../utils/activeTasks';
 import { DEFAULT_PAGE_SIZE, parsePage, parsePageSize } from '../utils/pagination';
 import {
   canCancel,
@@ -62,28 +73,40 @@ export function DashboardPage() {
   const { pushToast } = useToast();
   const { openNewTask } = useNewTask();
 
-  // View, status filter, search and page live in the URL, so returning from a task restores the same list.
+  // View, filters, sorting, search and page live in the URL, so returning from a task restores the same list.
   const [params, setParams] = useSearchParams();
   const view = parseView(params.get('view'));
   const doneStatus: DoneStatusFilter =
     view === 'done' ? parseDoneStatus(params.get('status')) : 'all';
+  const activeFilters = useMemo(() => parseActiveFilters(params), [params]);
+  const activeSort = useMemo(() => parseActiveSort(params), [params]);
+  const filtered = view === 'active' && hasActiveFilters(activeFilters);
   const search = params.get('q') ?? '';
-  const setParam = (key: string, value: string) =>
+  /** An empty value removes the parameter. */
+  const updateParams = (changes: Record<string, string>) =>
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev);
-        if (value) next.set(key, value);
-        else next.delete(key);
-        if (key === 'view' && value !== 'done') next.delete('status');
+        for (const [key, value] of Object.entries(changes)) {
+          if (value) next.set(key, value);
+          else next.delete(key);
+        }
+        // Filters belong to one view; the sorting is kept for the next visit.
+        if (next.get('view') !== prev.get('view')) {
+          for (const key of FILTER_PARAMS) next.delete(key);
+        }
         // Any other change makes a different list, which starts at its first page.
-        if (key !== 'page') next.delete('page');
+        if (!('page' in changes)) next.delete('page');
         return next;
       },
       { replace: true },
     );
+  const setParam = (key: string, value: string) => updateParams({ [key]: value });
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [confirmAction, setConfirmAction] = useState<SchedulerConfirmAction | null>(null);
+  // Held here, not in the row: live updates may move the row to another page while deciding.
+  const [deciding, setDeciding] = useState<WorkItem | null>(null);
   const actions = useWorkItemActions();
 
   const active = useQuery({
@@ -135,11 +158,19 @@ export function DashboardPage() {
         ? (archived.data?.work_items ?? [])
         : view === 'all'
           ? [...openItems].sort((a, b) => rank(a) - rank(b))
-          : openItems.filter(
-              (item) =>
-                groupOf(item.status) === view &&
-                (view !== 'done' || doneStatus === 'all' || item.status === doneStatus),
-            );
+          : view === 'active'
+            ? sortActiveTasks(
+                filterActiveTasks(
+                  openItems.filter((item) => groupOf(item.status) === 'active'),
+                  activeFilters,
+                ),
+                activeSort,
+              )
+            : openItems.filter(
+                (item) =>
+                  groupOf(item.status) === view &&
+                  (view !== 'done' || doneStatus === 'all' || item.status === doneStatus),
+              );
     const q = search.trim().toLowerCase();
     if (!q) return source;
     return source.filter((item) =>
@@ -156,7 +187,16 @@ export function DashboardPage() {
         .toLowerCase()
         .includes(q),
     );
-  }, [view, doneStatus, archived.data, openItems, search, repoNames]);
+  }, [
+    view,
+    doneStatus,
+    activeFilters,
+    activeSort,
+    archived.data,
+    openItems,
+    search,
+    repoNames,
+  ]);
 
   const pageSize = parsePageSize(params.get('size'));
   const page = parsePage(params.get('page'), Math.max(1, Math.ceil(listed.length / pageSize)));
@@ -231,6 +271,13 @@ export function DashboardPage() {
     onError: (e: Error) => pushToast('error', '全部取消失败', e.message),
   });
 
+  const applyFilters = (changes: Record<string, string>) => {
+    clearSelection();
+    updateParams(changes);
+  };
+  const clearFilters = () =>
+    applyFilters(Object.fromEntries(FILTER_PARAMS.map((key) => [key, ''])));
+
   const renderEmpty = () => {
     if (search.trim()) {
       return (
@@ -260,6 +307,11 @@ export function DashboardPage() {
                   className="fb-btn-ghost"
                 >
                   查看全部已结束
+                </button>
+              )}
+              {filtered && (
+                <button type="button" onClick={clearFilters} className="fb-btn-ghost">
+                  清除筛选
                 </button>
               )}
             </>
@@ -293,6 +345,19 @@ export function DashboardPage() {
                 查看全部已结束
               </button>
             ) : undefined
+          }
+        />
+      );
+    }
+    if (filtered && counts.active > 0) {
+      return (
+        <EmptyState
+          icon={ListFilter}
+          title="没有符合筛选条件的任务"
+          action={
+            <button type="button" onClick={clearFilters} className="fb-btn-secondary">
+              清除筛选
+            </button>
           }
         />
       );
@@ -410,6 +475,18 @@ export function DashboardPage() {
         </div>
       </div>
 
+      {view === 'active' && (
+        <ActiveTaskControls
+          filters={activeFilters}
+          sort={activeSort}
+          shown={listed.length}
+          total={counts.active}
+          onFilter={applyFilters}
+          onClearFilters={clearFilters}
+          onSort={updateParams}
+        />
+      )}
+
       {view === 'done' && (
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs text-faint">状态</span>
@@ -516,6 +593,7 @@ export function DashboardPage() {
                 selected={selectedIds.has(item.id)}
                 selecting={selecting}
                 onToggleSelect={() => toggleSelect(item)}
+                onDecide={() => setDeciding(item)}
                 actions={actions}
               />
             ))}
@@ -616,6 +694,9 @@ export function DashboardPage() {
         </div>
       )}
 
+      {deciding && (
+        <DecisionDialog key={deciding.id} item={deciding} onClose={() => setDeciding(null)} />
+      )}
       <DeleteWorkItemsDialog deletion={actions.deletion} />
       <ConfirmDialog
         open={confirmAction === 'pause'}

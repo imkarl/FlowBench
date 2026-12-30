@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +9,7 @@ use flowbench_core::{
     CooldownScope, CreateRepositoryRequest, DecisionBlocker, DeliveryPolicy, GeneralSettings,
     InitialSyncMode, IntegrationStrategy, Notification, NotificationKind, NotificationSeverity,
     PermissionMode, PipelineConfig, ProgressCheckpoint, PromptTemplates, Repository, ResumeTarget,
-    SOURCE_KIND_PROBLEM, StageKind, StageRun, StageRunStatus, ThinkingLevel,
+    SOURCE_KIND_PROBLEM, StageKind, StageRun, StageRunStatus, StageTiming, ThinkingLevel,
     UpdateRepositoryRequest, WorkItem, WorkItemDetail, WorkItemIntegration, WorkItemStatus,
     agent_cooldown_key, make_problem_work_item_id, make_work_item_id, new_id,
     normalized_model_name,
@@ -169,7 +169,8 @@ impl Store {
         ensure_work_item_archived_column(&conn)?;
         ensure_work_item_quota_columns(&conn)?;
         ensure_stage_run_rate_limit_column(&conn)?;
-        imports::ensure_sheet_status_columns(&conn)?;
+        ensure_blocker_brief_column(&conn)?;
+        imports::ensure_import_record_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -843,14 +844,15 @@ impl Store {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO work_item_integrations (
-                work_item_id, strategy, target_branch, push_default_branch,
+                work_item_id, strategy, target_branch, push_default_branch, squash_commits,
                 target_base_sha, had_conflicts, conflict_files_json,
                 verified_head_sha, last_error, cleaned_at, cleanup_summary, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(work_item_id) DO UPDATE SET
                 strategy = excluded.strategy,
                 target_branch = excluded.target_branch,
                 push_default_branch = excluded.push_default_branch,
+                squash_commits = excluded.squash_commits,
                 target_base_sha = excluded.target_base_sha,
                 had_conflicts = excluded.had_conflicts,
                 conflict_files_json = excluded.conflict_files_json,
@@ -864,6 +866,7 @@ impl Store {
                 rec.strategy.as_str(),
                 rec.target_branch,
                 if rec.push_default_branch { 1 } else { 0 },
+                if rec.squash_commits { 1 } else { 0 },
                 rec.target_base_sha,
                 if rec.had_conflicts { 1 } else { 0 },
                 conflict_json,
@@ -886,7 +889,7 @@ impl Store {
     ) -> StoreResult<Option<WorkItemIntegration>> {
         let conn = self.lock();
         conn.query_row(
-            "SELECT work_item_id, strategy, target_branch, push_default_branch,
+            "SELECT work_item_id, strategy, target_branch, push_default_branch, squash_commits,
                     target_base_sha, had_conflicts, conflict_files_json,
                     verified_head_sha, last_error, cleaned_at, cleanup_summary, updated_at
              FROM work_item_integrations
@@ -894,21 +897,22 @@ impl Store {
             params![work_item_id],
             |r| {
                 let strategy_str: String = r.get(1)?;
-                let conflict_raw: String = r.get(6)?;
-                let cleaned_at_raw: Option<String> = r.get(9)?;
-                let updated_raw: String = r.get(11)?;
+                let conflict_raw: String = r.get(7)?;
+                let cleaned_at_raw: Option<String> = r.get(10)?;
+                let updated_raw: String = r.get(12)?;
                 Ok(WorkItemIntegration {
                     work_item_id: r.get(0)?,
                     strategy: IntegrationStrategy::from_db_str(&strategy_str),
                     target_branch: r.get(2)?,
                     push_default_branch: r.get::<_, i64>(3)? != 0,
-                    target_base_sha: r.get(4)?,
-                    had_conflicts: r.get::<_, i64>(5)? != 0,
+                    squash_commits: r.get::<_, i64>(4)? != 0,
+                    target_base_sha: r.get(5)?,
+                    had_conflicts: r.get::<_, i64>(6)? != 0,
                     conflict_files: serde_json::from_str(&conflict_raw).unwrap_or_default(),
-                    verified_head_sha: r.get(7)?,
-                    last_error: r.get(8)?,
+                    verified_head_sha: r.get(8)?,
+                    last_error: r.get(9)?,
                     cleaned_at: parse_opt_dt(cleaned_at_raw),
-                    cleanup_summary: r.get(10)?,
+                    cleanup_summary: r.get(11)?,
                     updated_at: parse_dt(&updated_raw),
                 })
             },
@@ -1910,6 +1914,53 @@ impl Store {
         Ok(out)
     }
 
+    /// Per-stage time of each given work item, keyed by work item ID and ordered by when the
+    /// stage first ran. Items that never ran are absent.
+    pub fn list_stage_timings(
+        &self,
+        work_item_ids: &[&str],
+    ) -> StoreResult<HashMap<String, Vec<StageTiming>>> {
+        let ids_json = serde_json::to_string(work_item_ids)?;
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT work_item_id, stage, started_at, finished_at
+             FROM stage_runs
+             WHERE work_item_id IN (SELECT value FROM json_each(?1))
+             ORDER BY work_item_id, started_at ASC",
+        )?;
+        let mut rows = stmt.query(params![ids_json])?;
+        let mut out: HashMap<String, Vec<StageTiming>> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let Some(stage) = StageKind::from_db_str(&r.get::<_, String>(1)?) else {
+                continue;
+            };
+            let started_at = parse_dt(&r.get::<_, String>(2)?);
+            let finished_at = parse_opt_dt(r.get(3)?);
+            let timings = out.entry(r.get(0)?).or_default();
+            let idx = timings
+                .iter()
+                .position(|t| t.stage == stage)
+                .unwrap_or_else(|| {
+                    timings.push(StageTiming {
+                        stage,
+                        runs: 0,
+                        finished_ms: 0,
+                        running_since: None,
+                    });
+                    timings.len() - 1
+                });
+            let timing = &mut timings[idx];
+            timing.runs += 1;
+            match finished_at {
+                Some(end) => {
+                    timing.finished_ms += (end - started_at).num_milliseconds().max(0);
+                }
+                None => timing.running_since = Some(started_at),
+            }
+        }
+        Ok(out)
+    }
+
     pub fn latest_succeeded_handoff(
         &self,
         work_item_id: &str,
@@ -2180,8 +2231,8 @@ impl Store {
                     id, work_item_id, stage_run_id, stage, local_key, category,
                     severity, title, context, impact, resume_target, options_json,
                     recommended_option_id, recommendation_reason, status,
-                    selected_option_id, custom_instruction, resolved_at, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', NULL, NULL, NULL, ?15)",
+                    selected_option_id, custom_instruction, resolved_at, created_at, brief
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', NULL, NULL, NULL, ?15, ?16)",
                 params![
                     id,
                     work_item_id,
@@ -2198,6 +2249,7 @@ impl Store {
                     spec.recommended_option_id,
                     spec.recommendation_reason,
                     now_str,
+                    spec.brief,
                 ],
             )?;
             created_ids.push(id);
@@ -2230,7 +2282,7 @@ impl Store {
             "SELECT id, work_item_id, stage_run_id, stage, local_key, category, severity,
                     title, context, impact, resume_target, options_json,
                     recommended_option_id, recommendation_reason, status,
-                    selected_option_id, custom_instruction, resolved_at, created_at
+                    selected_option_id, custom_instruction, resolved_at, created_at, brief
              FROM decision_blockers
              WHERE work_item_id = ?1 AND status = 'open'
              ORDER BY created_at ASC"
@@ -2238,7 +2290,7 @@ impl Store {
             "SELECT id, work_item_id, stage_run_id, stage, local_key, category, severity,
                     title, context, impact, resume_target, options_json,
                     recommended_option_id, recommendation_reason, status,
-                    selected_option_id, custom_instruction, resolved_at, created_at
+                    selected_option_id, custom_instruction, resolved_at, created_at, brief
              FROM decision_blockers
              WHERE work_item_id = ?1
              ORDER BY created_at ASC"
@@ -2569,6 +2621,12 @@ fn ensure_integration_cleanup_columns(conn: &Connection) -> StoreResult<()> {
             [],
         )?;
     }
+    if !cols.iter().any(|c| c == "squash_commits") {
+        conn.execute(
+            "ALTER TABLE work_item_integrations ADD COLUMN squash_commits INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -2654,6 +2712,21 @@ fn ensure_stage_run_rate_limit_column(conn: &Connection) -> StoreResult<()> {
     if !cols.iter().any(|c| c == "rate_limited") {
         conn.execute(
             "ALTER TABLE stage_runs ADD COLUMN rate_limited INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_blocker_brief_column(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(decision_blockers)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == "brief") {
+        conn.execute(
+            "ALTER TABLE decision_blockers ADD COLUMN brief TEXT NOT NULL DEFAULT ''",
             [],
         )?;
     }
@@ -2890,6 +2963,7 @@ fn map_blocker_row(r: &Row<'_>) -> rusqlite::Result<DecisionBlocker> {
         custom_instruction: r.get(16)?,
         resolved_at: parse_opt_dt(r.get(17)?),
         created_at: parse_dt(&r.get::<_, String>(18)?),
+        brief: r.get(19)?,
     })
 }
 

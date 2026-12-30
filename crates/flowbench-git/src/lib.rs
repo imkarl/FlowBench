@@ -1285,6 +1285,14 @@ pub async fn existing_default_branch_refs(
     refs
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SquashSummary {
+    pub new_head_sha: String,
+    pub original_count: usize,
+    /// Original commit subjects ordered oldest -> newest.
+    pub subjects: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeIntegrationPrep {
     pub strategy: IntegrationStrategy,
@@ -1295,6 +1303,10 @@ pub struct WorktreeIntegrationPrep {
     pub conflict_files: Vec<String>,
     pub git_status_summary: String,
     pub already_up_to_date: bool,
+    #[serde(default)]
+    pub squashed_commit_count: usize,
+    #[serde(default)]
+    pub squashed_commit_subjects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1526,8 +1538,103 @@ async fn resolve_integration_target(
     }
 }
 
-/// Prepares a worktree for integration onto `default_branch` by executing `git rebase` or
-/// `git merge --no-ff` inside the isolated worktree (never touching the main repository).
+/// Squashes multiple commits on `worktree_path`'s current branch since the merge-base with
+/// `base_ref_or_sha` into a single commit using the earliest own commit's message.
+///
+/// Returns `Ok(None)` without modifying git history when the branch has 0 or 1 commits above
+/// `merge-base`, or when the net tree diff against `merge-base` is empty.
+pub async fn squash_branch_commits_onto(
+    worktree_path: &Path,
+    base_ref_or_sha: &str,
+) -> Result<Option<SquashSummary>> {
+    let merge_base = run_git(worktree_path, &["merge-base", "HEAD", base_ref_or_sha]).await?;
+    let orig_head = head_commit_sha(worktree_path).await?;
+    if orig_head == merge_base {
+        return Ok(None);
+    }
+
+    let range = format!("{merge_base}..HEAD");
+    let count: usize = run_git(worktree_path, &["rev-list", "--count", &range])
+        .await?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if count <= 1 {
+        return Ok(None);
+    }
+
+    let head_tree = run_git(worktree_path, &["rev-parse", "HEAD^{tree}"]).await?;
+    let base_tree = run_git(worktree_path, &["rev-parse", &format!("{merge_base}^{{tree}}")]).await?;
+    if head_tree == base_tree {
+        return Ok(None);
+    }
+
+    let mut own = list_own_commits(worktree_path, "HEAD", &[&merge_base]).await?;
+    own.reverse();
+    let subjects: Vec<String> = own.iter().map(|c| c.subject.clone()).collect();
+    let (primary_sha, message) = if let Some(first) = own.first() {
+        let msg = if first.body.is_empty() {
+            first.subject.clone()
+        } else {
+            format!("{}\n\n{}", first.subject, first.body)
+        };
+        (first.sha.clone(), msg)
+    } else {
+        let raw = run_git(worktree_path, &["log", "-1", "--format=%B", "HEAD"]).await?;
+        (orig_head.clone(), raw)
+    };
+
+    let author_meta = run_git(worktree_path, &["log", "-1", "--format=%an%x1f%ae", &primary_sha])
+        .await
+        .ok();
+    let (author_name, author_email) = author_meta
+        .as_deref()
+        .and_then(|raw| raw.split_once('\u{1f}'))
+        .map(|(n, e)| (n.trim().to_string(), e.trim().to_string()))
+        .unwrap_or_default();
+
+    let reset_out = run_git_non_interactive(worktree_path, &["reset", "--soft", &merge_base]).await?;
+    if !reset_out.status.success() {
+        let stderr = String::from_utf8_lossy(&reset_out.stderr).trim().to_string();
+        return Err(anyhow!("git reset --soft {merge_base} failed: {stderr}"));
+    }
+
+    let mut commit_cmd = Command::new("git");
+    commit_cmd
+        .args(["commit", "--no-verify", "-m", &message])
+        .current_dir(worktree_path)
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if !author_name.is_empty() {
+        commit_cmd.env("GIT_AUTHOR_NAME", &author_name);
+    }
+    if !author_email.is_empty() {
+        commit_cmd.env("GIT_AUTHOR_EMAIL", &author_email);
+    }
+    let commit_out = commit_cmd
+        .output()
+        .await
+        .with_context(|| format!("failed to invoke git commit in {}", worktree_path.display()))?;
+    if !commit_out.status.success() {
+        let _ = run_git_non_interactive(worktree_path, &["reset", "--soft", &orig_head]).await;
+        let stderr = String::from_utf8_lossy(&commit_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(anyhow!("squash git commit failed: {detail}"));
+    }
+
+    let new_head_sha = head_commit_sha(worktree_path).await?;
+    Ok(Some(SquashSummary {
+        new_head_sha,
+        original_count: count,
+        subjects,
+    }))
+}
+
+/// Prepares a worktree for integration onto `default_branch` by optionally squashing multiple
+/// branch commits into one and then executing `git rebase` or `git merge --no-ff` inside the
+/// isolated worktree (never touching the main repository).
 ///
 /// If conflicts arise, leaves the worktree in the paused rebase/merge state with `had_conflicts = true`
 /// so the configured Integration Check Agent can resolve them and run verification.
@@ -1537,6 +1644,7 @@ pub async fn prepare_worktree_integration(
     default_branch: &str,
     strategy: IntegrationStrategy,
     push_default_branch: bool,
+    squash_commits: bool,
 ) -> Result<WorktreeIntegrationPrep> {
     // Perform best-effort remote fetch outside `repo_lock` so slow network fetches never block deletes/cleanups.
     fetch_default_branch_best_effort(local_repo_path, default_branch).await;
@@ -1563,6 +1671,8 @@ pub async fn prepare_worktree_integration(
             conflict_files,
             git_status_summary: status_summary,
             already_up_to_date: false,
+            squashed_commit_count: 0,
+            squashed_commit_subjects: vec![],
         });
     }
 
@@ -1580,6 +1690,18 @@ pub async fn prepare_worktree_integration(
             dirty_tracked
         ));
     }
+
+    // Squash multi-commit task branches into a single commit BEFORE checking `already_up_to_date`
+    // or replaying onto `target_ref`, so branches already based on the latest default branch are
+    // also collapsed and rebase conflicts only need to be resolved once.
+    let (squashed_commit_count, squashed_commit_subjects) = if squash_commits {
+        match squash_branch_commits_onto(worktree_path, &target_base_sha).await? {
+            Some(summary) => (summary.original_count, summary.subjects),
+            None => (0, vec![]),
+        }
+    } else {
+        (0, vec![])
+    };
 
     // If HEAD already contains target_base_sha (e.g. re-running check after manual fix), no new git op needed
     if git_succeeds(
@@ -1600,6 +1722,8 @@ pub async fn prepare_worktree_integration(
             conflict_files: vec![],
             git_status_summary: status_summary,
             already_up_to_date: true,
+            squashed_commit_count,
+            squashed_commit_subjects,
         });
     }
 
@@ -1629,6 +1753,8 @@ pub async fn prepare_worktree_integration(
             conflict_files: vec![],
             git_status_summary: status_summary,
             already_up_to_date: false,
+            squashed_commit_count,
+            squashed_commit_subjects,
         });
     }
 
@@ -1653,6 +1779,8 @@ pub async fn prepare_worktree_integration(
             conflict_files,
             git_status_summary,
             already_up_to_date: false,
+            squashed_commit_count,
+            squashed_commit_subjects,
         });
     }
 

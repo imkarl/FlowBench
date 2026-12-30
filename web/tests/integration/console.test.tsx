@@ -169,6 +169,46 @@ describe('navigation', () => {
 });
 
 describe('new task', () => {
+  it('starts with a template and submits only the sections that were filled in', async () => {
+    const { calls, user } = renderConsole('/', () => ITEM);
+    await user.click(await screen.findByRole('button', { name: '新建任务' }));
+    const dialog = within(await screen.findByRole('dialog', { name: '新建任务' }));
+    const textarea = dialog.getByLabelText('任务内容');
+
+    expect(textarea).toHaveValue(
+      '## 问题描述\n\n\n## 复现步骤\n\n\n## 现状\n\n\n## 期望结果\n',
+    );
+    expect(dialog.getByRole('button', { name: '创建任务' })).toBeDisabled();
+
+    // The caret is already below the first heading.
+    expect(textarea).toHaveFocus();
+    await user.keyboard('登录页白屏');
+    expect(textarea).toHaveValue(
+      '## 问题描述\n登录页白屏\n\n## 复现步骤\n\n\n## 现状\n\n\n## 期望结果\n',
+    );
+    await user.type(textarea, '正常显示');
+    await user.click(dialog.getByRole('button', { name: '创建任务' }));
+
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body).toEqual({
+      repo: 'r1',
+      description: '## 问题描述\n登录页白屏\n\n## 期望结果\n正常显示',
+      labels: [],
+    });
+  });
+
+  it('restores the template when the dialog is reopened after clearing the box', async () => {
+    const { user } = renderConsole('/');
+    const open = await screen.findByRole('button', { name: '新建任务' });
+    await user.click(open);
+    await user.clear(await screen.findByLabelText('任务内容'));
+    await user.keyboard('{Escape}');
+    await user.click(open);
+    expect((await screen.findByLabelText<HTMLTextAreaElement>('任务内容')).value).toMatch(
+      /^## 问题描述\n/,
+    );
+  });
+
   it('sends an issue link to the issue endpoint of the repository it names', async () => {
     const { calls, user } = renderConsole('/', () => ITEM);
     await user.click(await screen.findByRole('button', { name: '新建任务' }));
@@ -240,6 +280,7 @@ describe('new task', () => {
     const dialog = within(await screen.findByRole('dialog', { name: '新建任务' }));
     const textarea = dialog.getByLabelText('任务内容');
 
+    await user.clear(textarea);
     await user.type(textarea, '点击登录报错：');
 
     const pngFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'error.png', {
@@ -671,6 +712,100 @@ describe('task list pages', () => {
     renderConsole('/');
     await screen.findByText('限流统计不准');
     expect(screen.queryByRole('navigation', { name: '分页' })).not.toBeInTheDocument();
+  });
+});
+
+describe('active task filters and sorting', () => {
+  const HOME = RESPONSES['/work-items'];
+  const titles = () =>
+    screen.getAllByTestId(/^task-row-/).map((row) => within(row).getAllByRole('link')[0].textContent);
+
+  const renderActive = (path: string) => {
+    const make = (n: number, fields: Partial<WorkItem>) => ({
+      ...ITEM,
+      id: `r1#${n}`,
+      external_number: n,
+      created_at: new Date(2026, 11, n, 12).toISOString(),
+      ...fields,
+    });
+    RESPONSES['/work-items'] = {
+      work_items: [
+        make(1, { title: '编码任务', status: 'implementing', current_stage: 'implement' }),
+        make(2, { title: '验证任务', status: 'verifying', current_stage: 'verify' }),
+        make(3, { title: '排队问题', status: 'queued', source_kind: 'problem' }),
+        make(4, { title: '完成任务', status: 'completed' }),
+      ],
+      archived_count: 0,
+      scheduler_paused: false,
+    };
+    return renderConsole(path);
+  };
+
+  afterEach(() => {
+    RESPONSES['/work-items'] = HOME;
+  });
+
+  it('appears in the 进行中 tab only and combines its filters', async () => {
+    const { user } = renderActive('/');
+    await screen.findByText('编码任务');
+    expect(screen.queryByLabelText('任务状态')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '进行中 3' }));
+    await user.click(screen.getByLabelText('选择任务 #1 编码任务'));
+    await user.selectOptions(screen.getByLabelText('任务来源'), 'GitHub Issue');
+    expect(titles()).toEqual(['编码任务', '验证任务']);
+    expect(screen.queryByRole('toolbar', { name: '批量操作' })).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('完成阶段'), '已完成编码实现');
+    expect(titles()).toEqual(['验证任务']);
+    expect(screen.getByText('1 / 3 项')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('任务状态'), '排队中');
+    expect(screen.getByText('没有符合筛选条件的任务')).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: '清除筛选' })[0]);
+    expect(titles()).toHaveLength(3);
+  });
+
+  it('combines with the search and ends with the visit to the tab', async () => {
+    const { user } = renderActive('/?view=active&status=queued');
+    await screen.findByText('排队问题');
+    fireEvent.change(screen.getByLabelText('筛选任务'), { target: { value: '验证' } });
+    expect(screen.getByText('没有匹配“验证”的任务')).toBeInTheDocument();
+    await user.click(screen.getByText('清除搜索'));
+    expect(titles()).toEqual(['排队问题']);
+
+    await user.click(screen.getByRole('tab', { name: '已结束 1' }));
+    expect(titles()).toEqual(['完成任务']);
+    await user.click(screen.getByRole('tab', { name: '进行中 3' }));
+    expect(titles()).toHaveLength(3);
+  });
+
+  it('filters by a custom range of days', async () => {
+    const { user } = renderActive('/?view=active');
+    await user.selectOptions(await screen.findByLabelText('添加日期'), '自定义日期');
+    expect(titles()).toHaveLength(3);
+    fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-12-02' } });
+    expect(titles()).toEqual(['验证任务', '排队问题']);
+    fireEvent.change(screen.getByLabelText('结束日期'), { target: { value: '2026-12-02' } });
+    expect(titles()).toEqual(['验证任务']);
+    await user.click(screen.getByRole('button', { name: '清除筛选' }));
+    expect(screen.queryByLabelText('开始日期')).not.toBeInTheDocument();
+    expect(titles()).toHaveLength(3);
+  });
+
+  it('sorts in either direction and restores filters and sorting from the URL', async () => {
+    const { user } = renderActive('/?view=active&source=issue&sort=created');
+    await screen.findByText('编码任务');
+    expect(screen.getByLabelText('任务来源')).toHaveValue('issue');
+    expect(titles()).toEqual(['验证任务', '编码任务']);
+    await user.click(screen.getByRole('button', { name: '降序' }));
+    expect(titles()).toEqual(['编码任务', '验证任务']);
+
+    await user.selectOptions(screen.getByLabelText('排序方式'), '按完成阶段');
+    expect(screen.getByRole('button', { name: '降序' })).toBeInTheDocument();
+    expect(titles()).toEqual(['验证任务', '编码任务']);
+    await user.selectOptions(screen.getByLabelText('排序方式'), '默认排序');
+    expect(screen.queryByRole('button', { name: '降序' })).not.toBeInTheDocument();
+    expect(titles()).toEqual(['编码任务', '验证任务']);
   });
 });
 

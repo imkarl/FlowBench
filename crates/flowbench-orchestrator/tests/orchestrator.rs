@@ -378,6 +378,7 @@ esac
                 comment_body: Some("hello".to_string()),
                 review_feedback: None,
                 push_default_branch: false,
+                squash_commits: None,
             }
         )
         .await,
@@ -395,6 +396,7 @@ esac
                 comment_body: None,
                 review_feedback: None,
                 push_default_branch: false,
+                squash_commits: None,
             },
         )
         .await
@@ -558,6 +560,7 @@ async fn rebase_with_conflict_agent_reject_back_to_implement_and_local_land_flow
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -605,6 +608,7 @@ async fn rebase_with_conflict_agent_reject_back_to_implement_and_local_land_flow
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -695,6 +699,7 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
         auto_mode: flowbench_core::AutoIntegrationMode::Rebase,
         auto_push_default_branch: false,
         auto_cleanup_after_merge: true,
+        squash_commits: true,
     };
     store.set_pipeline_config(&cfg).unwrap();
 
@@ -791,6 +796,7 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
                 comment_body: None,
                 review_feedback: None,
                 push_default_branch: false,
+                squash_commits: None,
             },
         )
         .await
@@ -820,6 +826,7 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
                 comment_body: None,
                 review_feedback: None,
                 push_default_branch: true,
+                squash_commits: None,
             },
         )
         .await
@@ -844,6 +851,7 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
                 comment_body: None,
                 review_feedback: None,
                 push_default_branch: false,
+                squash_commits: None,
             },
         )
         .await,
@@ -856,6 +864,7 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
         auto_mode: flowbench_core::AutoIntegrationMode::Merge,
         auto_push_default_branch: true,
         auto_cleanup_after_merge: false,
+        squash_commits: true,
     };
     store.set_pipeline_config(&cfg).unwrap();
 
@@ -901,6 +910,7 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
         auto_mode: flowbench_core::AutoIntegrationMode::Manual,
         auto_push_default_branch: false,
         auto_cleanup_after_merge: true,
+        squash_commits: true,
     };
     store.set_pipeline_config(&cfg).unwrap();
 
@@ -1318,6 +1328,7 @@ async fn three_tier_landing_in_orchestrator_auto_lands_disjoint_and_overlap_and_
         auto_mode: flowbench_core::AutoIntegrationMode::Manual,
         auto_push_default_branch: false,
         auto_cleanup_after_merge: true,
+        squash_commits: true,
     };
     store.set_pipeline_config(&cfg).unwrap();
 
@@ -1377,6 +1388,7 @@ async fn three_tier_landing_in_orchestrator_auto_lands_disjoint_and_overlap_and_
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -1415,6 +1427,7 @@ async fn three_tier_landing_in_orchestrator_auto_lands_disjoint_and_overlap_and_
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -1455,6 +1468,7 @@ async fn three_tier_landing_in_orchestrator_auto_lands_disjoint_and_overlap_and_
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -1609,6 +1623,7 @@ esac
         auto_mode: flowbench_core::AutoIntegrationMode::Manual,
         auto_push_default_branch: false,
         auto_cleanup_after_merge: true,
+        squash_commits: true,
     };
     store.set_pipeline_config(&cfg).unwrap();
 
@@ -1667,6 +1682,7 @@ esac
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -1705,6 +1721,7 @@ esac
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -1742,6 +1759,7 @@ esac
             comment_body: None,
             review_feedback: None,
             push_default_branch: false,
+            squash_commits: None,
         },
     )
     .await
@@ -2038,9 +2056,10 @@ EOF
 if [ "${FLOWBENCH_AUTO_FINALIZE:-0}" = "1" ]; then
   # Must enter continue mode (not lightweight finalize_only) and guide commit + remaining tests!
   [ "${FLOWBENCH_AUTO_FINALIZE_MODE:-}" = "continue" ] || { echo "expected continue mode, got ${FLOWBENCH_AUTO_FINALIZE_MODE:-}" >&2; exit 3; }
-  printf "%s" "$PROMPT_ARG" | grep -q "FlowBench Auto-Continue" || { echo "missing Auto-Continue prompt" >&2; exit 4; }
-  printf "%s" "$PROMPT_ARG" | grep -q "85%" || { echo "missing 85% progress context" >&2; exit 5; }
-  printf "%s" "$PROMPT_ARG" | grep -q "app.txt" || { echo "missing uncommitted file app.txt" >&2; exit 6; }
+  # No pipe: under pipefail, grep -q quitting early can fail the writer with SIGPIPE.
+  grep -q "FlowBench Auto-Continue" <<<"$PROMPT_ARG" || { echo "missing Auto-Continue prompt" >&2; exit 4; }
+  grep -q "85%" <<<"$PROMPT_ARG" || { echo "missing 85% progress context" >&2; exit 5; }
+  grep -q "app.txt" <<<"$PROMPT_ARG" || { echo "missing uncommitted file app.txt" >&2; exit 6; }
 
   git add app.txt
   git commit -m "feat: add pagination prev/next controls (#${ISSUE})" >/dev/null 2>&1
@@ -2174,8 +2193,9 @@ fi
 ;;
   plan)
 # Plan stage MUST receive the auto-resolved decision in {{handoff.user_decisions}}!
-printf "%s" "$PROMPT_ARG" | grep -q "full_width_header_row" || { echo "missing auto-resolved option in Plan prompt" >&2; exit 7; }
-printf "%s" "$PROMPT_ARG" | grep -q "FlowBench 自动抉择" || { echo "missing auto-resolve marker in Plan prompt" >&2; exit 8; }
+# No pipe: under pipefail, grep -q quitting early can fail the writer with SIGPIPE.
+grep -q "full_width_header_row" <<<"$PROMPT_ARG" || { echo "missing auto-resolved option in Plan prompt" >&2; exit 7; }
+grep -q "FlowBench 自动抉择" <<<"$PROMPT_ARG" || { echo "missing auto-resolve marker in Plan prompt" >&2; exit 8; }
 cat <<EOF
 {"event":"result","result":{"conversation_id":"${SID}","status":"SUCCESS","response":"plan ok","structured_output":{"plan_summary":"Implement header row layout","file_changes":[{"path":"app.txt","action":"modify","purpose":"layout"}],"test_plan":[],"verification_commands":["cat app.txt"],"rollback_and_risk_notes":[],"blockers":[]},"usage":{"input_tokens":80,"output_tokens":30}}}
 EOF
@@ -2447,6 +2467,7 @@ async fn wait_external_posts_comment_without_self_wakeup_and_wakes_on_new_extern
                 category: BlockerCategory::MissingInfo,
                 severity: BlockerSeverity::Blocking,
                 title: "等待 QA 复测".to_string(),
+                brief: String::new(),
                 context: "需要新包日志".to_string(),
                 impact: "无法定性".to_string(),
                 resume_target: ResumeTarget::CurrentStageRerun,
@@ -3606,4 +3627,197 @@ exit 1
     let done = wait_for_status(&store, &item.id, WorkItemStatus::AwaitingApproval, 10).await;
     assert_eq!(done.status, WorkItemStatus::AwaitingApproval);
     assert!(done.quota_wait_until.is_none());
+}
+
+#[tokio::test]
+async fn auto_rebase_squashes_multi_commit_task_and_integrate_timeout_recommends_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let paths = FlowBenchPaths::resolve(Some(&dir.path().join("fb-home")));
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_file).unwrap();
+
+    let marker_dir = dir.path().join("markers");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let script_path = dir.path().join("multi-commit-agent.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+PROMPT="$(cat)"
+MARKERS="{markers}"
+
+case "$FLOWBENCH_STAGE" in
+  analysis)
+    printf '%s\n' '{{"type":"result","structured_output":{{"decision":"proceed","category":"bug","priority":"p1","summary":"analysis","root_cause":"root","affected_files":["app.txt"],"acceptance_criteria":["ok"],"blockers":[]}},"usage":{{"input_tokens":50,"output_tokens":20}},"total_cost_usd":0.01}}'
+    ;;
+  plan)
+    printf '%s\n' '{{"type":"result","structured_output":{{"plan_summary":"plan","file_changes":[{{"path":"app.txt","action":"modify","summary":"edit"}}],"test_plan":[],"verification_commands":["cat app.txt"],"rollback_and_risk_notes":[],"blockers":[]}},"usage":{{"input_tokens":50,"output_tokens":20}},"total_cost_usd":0.01}}'
+    ;;
+  implement)
+    printf "%s" "$PROMPT" | grep -q "单 Commit 约束" || {{ echo "missing single-commit instruction in implement prompt" >&2; exit 3; }}
+    # Intentionally create a separate commit each time to test the integration squash safeguard
+    if [ ! -f "$MARKERS/impl-round-1" ]; then
+      touch "$MARKERS/impl-round-1"
+      echo "primary impl" >> app.txt
+      git add app.txt
+      git commit -q -m "fix(downloads): primary single commit message"
+    else
+      echo "fix loop patch" >> app.txt
+      git add app.txt
+      git commit -q -m "fix(downloads): follow-up patch from verify"
+    fi
+    SHA="$(git rev-parse HEAD)"
+    printf '%s\n' "{{\"type\":\"result\",\"structured_output\":{{\"status\":\"completed\",\"summary\":\"implemented\",\"changed_files\":[\"app.txt\"],\"tests_added_or_updated\":[],\"commands_executed\":[],\"commit_sha\":\"$SHA\",\"notes_for_reviewer\":\"ok\",\"blockers\":[]}},\"usage\":{{\"input_tokens\":80,\"output_tokens\":30}},\"total_cost_usd\":0.01}}"
+    ;;
+  verify)
+    if [ ! -f "$MARKERS/verify-requested-changes" ]; then
+      touch "$MARKERS/verify-requested-changes"
+      printf '%s\n' '{{"type":"result","structured_output":{{"verdict":"request_changes","summary":"Need edge case","checks":[{{"name":"smoke","command":"cat app.txt","passed":false,"output_excerpt":"missing"}}],"blocking_issues":[{{"severity":"high","file":"app.txt","line":1,"issue":"missing edge case","suggestion":"add second line"}}],"non_blocking_notes":[],"draft_pr":null,"draft_issue_reply_markdown":null,"blockers":[]}},"usage":{{"input_tokens":50,"output_tokens":20}},"total_cost_usd":0.01}}'
+    else
+      printf '%s\n' '{{"type":"result","structured_output":{{"verdict":"approve","summary":"looks good","checks":[{{"name":"smoke","command":"cat app.txt","passed":true,"output_excerpt":"ok"}}],"blocking_issues":[],"non_blocking_notes":[],"draft_pr":null,"draft_issue_reply_markdown":null,"blockers":[]}},"usage":{{"input_tokens":50,"output_tokens":20}},"total_cost_usd":0.01}}'
+    fi
+    ;;
+  integrate)
+    if [ ! -f "$MARKERS/integrate-timed-out-once" ]; then
+      printf "%s" "$PROMPT" | grep -q "已将本分支原有的 2 个提交压缩为 1 个提交" || {{ echo "missing squash context in integrate prompt" >&2; exit 4; }}
+      touch "$MARKERS/integrate-timed-out-once"
+      sleep 6
+    fi
+    # Simulate an Integrate agent unexpectedly creating an extra tweak commit on top of the squashed commit
+    echo "integrate tweak" >> app.txt
+    git add app.txt
+    git commit -q -m "chore: extra integrate tweak"
+    printf '%s\n' '{{"type":"result","structured_output":{{"verdict":"approve","summary":"integrated cleanly","conflicts_resolved":[],"checks":[{{"name":"smoke","command":"cat app.txt","passed":true,"output_excerpt":"ok"}}],"blocking_issues":[],"blockers":[]}},"usage":{{"input_tokens":50,"output_tokens":20}},"total_cost_usd":0.01}}'
+    ;;
+esac
+"#,
+        markers = marker_dir.display()
+    );
+    flowbench_testkit::scripts::write_executable_script(&script_path, &script);
+
+    let mut cfg = test_pipeline_with_fake_agent(&script_path);
+    cfg.integrate.spec.timeout_secs = 2;
+    cfg.integration_policy = flowbench_core::IntegrationPolicy {
+        auto_mode: flowbench_core::AutoIntegrationMode::Rebase,
+        auto_push_default_branch: false,
+        auto_cleanup_after_merge: true,
+        squash_commits: true,
+    };
+    store.set_pipeline_config(&cfg).unwrap();
+
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "acme".into(),
+            name: "single-commit-demo".into(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().into(),
+            default_branch: "main".into(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 300,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.into(),
+            initial_sync_mode: InitialSyncMode::NewOnly,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let main_before = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "main"])
+            .current_dir(&local_repo)
+            .output()
+            .await
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths.clone(),
+        GitHubClient::new("http://127.0.0.1:9"),
+    )
+    .with_grace_period(Duration::from_secs(1));
+    orch.start_background_loops().await;
+
+    let item = orch
+        .enqueue_problem(CreateProblemRequest {
+            repo: repo.id.clone(),
+            title: Some("Ensure single commit landing".into()),
+            description: "Should collapse fix-loop commits and recommend rerun on integrate timeout".into(),
+            labels: vec![],
+            author: None,
+        })
+        .await
+        .unwrap();
+
+    // First Integrate attempt times out -> MUST raise runtime blocker recommending opt-rerun-integrate!
+    let paused = wait_for_status(&store, &item.id, WorkItemStatus::PausedForDecision, 30).await;
+    assert_eq!(paused.current_stage.as_deref(), Some("integrate"));
+    let blockers = store.list_blockers(&item.id, true).unwrap();
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0].local_key, "blk-integrate-ops-runtime-1");
+    assert_eq!(
+        blockers[0].recommended_option_id.as_deref(),
+        Some("opt-rerun-integrate")
+    );
+
+    // Raise Integrate timeout and submit recommended option -> reruns Integrate directly without back-to-implement
+    cfg.integrate.spec.timeout_secs = 30;
+    store.set_pipeline_config(&cfg).unwrap();
+    orch.submit_decisions(
+        &item.id,
+        SubmitDecisionsRequest {
+            decisions: vec![BlockerDecisionInput {
+                blocker_id: blockers[0].id.clone(),
+                selected_option_id: Some("opt-rerun-integrate".to_string()),
+                custom_instruction: None,
+            }],
+            resume_target_override: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let done = wait_for_status(&store, &item.id, WorkItemStatus::Completed, 30).await;
+    assert_eq!(done.status, WorkItemStatus::Completed);
+
+    // Implement MUST only have run twice (initial + verify fix-loop), NOT a 3rd time!
+    let impl_runs: Vec<_> = store
+        .list_stage_runs(&item.id)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.stage == StageKind::Implement)
+        .collect();
+    assert_eq!(impl_runs.len(), 2);
+
+    // main MUST have strictly ONE commit above main_before containing ALL edits!
+    let count_out = String::from_utf8(
+        Command::new("git")
+            .args(["rev-list", "--count", &format!("{main_before}..main")])
+            .current_dir(&local_repo)
+            .output()
+            .await
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(count_out.trim(), "1");
+
+    let commits = orch.get_work_item_commits(&item.id).await.unwrap();
+    assert_eq!(commits.merged_into.as_deref(), Some("main"));
+    assert_eq!(commits.commits.len(), 1);
+    assert_eq!(
+        commits.commits[0].subject,
+        "fix(downloads): primary single commit message"
+    );
+
+    let app_txt = fs::read_to_string(local_repo.join("app.txt")).unwrap();
+    assert!(app_txt.contains("primary impl"), "{app_txt}");
+    assert!(app_txt.contains("fix loop patch"), "{app_txt}");
+    assert!(app_txt.contains("integrate tweak"), "{app_txt}");
 }

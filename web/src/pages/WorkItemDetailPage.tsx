@@ -15,11 +15,8 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { api, ApiClientError } from '../api';
-import {
-  BlockerDecisionPanel,
-  DecisionHistory,
-  type DecisionPayload,
-} from '../components/BlockerDecisionPanel';
+import { AgentTranscript } from '../components/AgentTranscript';
+import { BlockerDecisionPanel, DecisionHistory } from '../components/BlockerDecisionPanel';
 import { CopyButton } from '../components/CopyButton';
 import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { DeliveryPanel, type DeliverPayload } from '../components/DeliveryPanel';
@@ -29,7 +26,6 @@ import { Menu } from '../components/Menu';
 import { ResumeActions } from '../components/ResumeActions';
 import { SourceBadge } from '../components/SourceBadge';
 import { StageStepper } from '../components/StageStepper';
-import { StreamLogViewer } from '../components/StreamLogViewer';
 import {
   FixCard,
   ManualVerificationCard,
@@ -42,6 +38,7 @@ import { useToast } from '../components/ToastProvider';
 import { Disclosure, EmptyState, Skeleton, Tabs } from '../components/ui';
 import { primaryControl, workItemMenu, type PrimaryControl } from '../components/workItemMenu';
 import { WorkspaceCard } from '../components/WorkspaceStatus';
+import { useDecisionActions } from '../hooks/useDecisionActions';
 import { useEventStream } from '../hooks/useEventStream';
 import { useWorkItemActions } from '../hooks/useWorkItemActions';
 import {
@@ -50,7 +47,6 @@ import {
   type ProgressCheckpoint,
   type StageKind,
   type StageRun,
-  type WaitExternalPayload,
   type WorkItem,
   type WorkItemDetail,
 } from '../types';
@@ -162,22 +158,7 @@ function TaskDetail({
     }
   };
 
-  const decisionMut = useMutation({
-    mutationFn: (payload: DecisionPayload) => api.submitDecisions(item.id, payload),
-    onSuccess: () => {
-      refresh();
-      pushToast('success', '决策已提交', '任务会带着你的选择继续');
-    },
-    onError: (e: Error) => pushToast('error', '提交决策失败', e.message),
-  });
-  const waitMut = useMutation({
-    mutationFn: (payload: WaitExternalPayload) => api.waitExternalWorkItem(item.id, payload),
-    onSuccess: (updated) => {
-      refresh();
-      pushToast('success', '已搁置，等待外部回复', updated.status_summary);
-    },
-    onError: (e: Error) => pushToast('error', '操作失败', e.message),
-  });
+  const decision = useDecisionActions(item.id);
   const deliverMut = useMutation({
     mutationFn: (payload: DeliverPayload) => api.deliverWorkItem(item.id, payload),
     onSuccess: (updated, payload) => {
@@ -326,11 +307,11 @@ function TaskDetail({
             <BlockerDecisionPanel
               key={openBlockers.map((b) => b.id).join()}
               blockers={blockers}
-              isSubmitting={decisionMut.isPending}
+              isSubmitting={decision.isSubmitting}
               isGitHubIssue={!isProblem}
-              isWaitingExternalSubmitting={waitMut.isPending}
-              onSubmit={(payload) => decisionMut.mutate(payload)}
-              onWaitExternal={isDecision ? (payload) => waitMut.mutate(payload) : undefined}
+              isWaitingExternalSubmitting={decision.isWaitingExternalSubmitting}
+              onSubmit={decision.submit}
+              onWaitExternal={isDecision ? decision.waitExternal : undefined}
             />
           </div>
 
@@ -384,7 +365,7 @@ function TaskDetail({
   );
 }
 
-/** One stage run: what executed it, how it went, and its log. */
+/** One stage run: what executed it, how it went, and what the agent said and did. */
 function RunView({
   run,
   runs,
@@ -414,7 +395,7 @@ function RunView({
     return (
       <div className="fb-card">
         <EmptyState icon={Play} title="还没有开始执行">
-          轮到这项任务时，会自动开始并在这里显示实时日志。
+          轮到这项任务时，会自动开始并在这里实时显示 Agent 的输出。
         </EmptyState>
       </div>
     );
@@ -472,7 +453,13 @@ function RunView({
         </div>
       )}
 
-      <StreamLogViewer logs={logs} liveEvents={liveEvents} stageRunId={run.id} />
+      <AgentTranscript
+        key={run.id}
+        logs={logs}
+        liveEvents={liveEvents}
+        stageRunId={run.id}
+        running={run.status === 'running'}
+      />
 
       <Disclosure
         open={showDetails}
@@ -484,6 +471,7 @@ function RunView({
           {run.handoff_json && (
             <CodeBlock label="阶段产物" text={JSON.stringify(run.handoff_json, null, 2)} />
           )}
+          {logs?.stderr?.trim() && <CodeBlock label="错误输出" text={logs.stderr.trim()} />}
         </div>
       </Disclosure>
     </div>

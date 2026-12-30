@@ -89,7 +89,7 @@ curl -sS -X POST http://127.0.0.1:1024/api/v1/work-items \
 | --- | --- | --- | --- |
 | `repo` | string | 是 | 仓库 ID 或 `owner/name` |
 | `description` | string | 是 | 问题描述，支持 Markdown，不能为空白 |
-| `title` | string | 否 | 省略或为空时，取描述中第一个非空且不是纯图片的行，最长 80 个字符 |
+| `title` | string | 否 | 省略或为空时，取描述中第一个有内容的行（跳过纯图片行和“## 问题描述”“## 复现步骤”等模板小标题），最长 80 个字符 |
 | `labels` | string[] | 否 | 标签，自动去重 |
 | `author` | string | 否 | 默认 `local` |
 

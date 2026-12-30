@@ -100,6 +100,7 @@ fn legacy_pipeline_config_without_worktree_bootstrap_deserializes_with_defaults(
     assert_eq!(parsed.integration_policy.auto_mode, AutoIntegrationMode::Manual);
     assert!(!parsed.integration_policy.auto_push_default_branch);
     assert!(parsed.integration_policy.auto_cleanup_after_merge);
+    assert!(parsed.integration_policy.squash_commits);
     assert_eq!(
         compute_overall_progress(&parsed, true, &StageKind::ALL, Some(StageKind::Integrate), 50),
         95
@@ -112,11 +113,19 @@ fn integration_policy_roundtrips_auto_modes_and_cleanup_toggle() {
         auto_mode: AutoIntegrationMode::Rebase,
         auto_push_default_branch: true,
         auto_cleanup_after_merge: false,
+        squash_commits: false,
     };
     let json = serde_json::to_string(&policy).unwrap();
     assert!(json.contains("\"rebase\""));
     let back: IntegrationPolicy = serde_json::from_str(&json).unwrap();
     assert_eq!(back, policy);
+
+    // Legacy JSON without `squash_commits` defaults to true
+    let legacy: IntegrationPolicy = serde_json::from_str(
+        r#"{"auto_mode":"rebase","auto_push_default_branch":false,"auto_cleanup_after_merge":true}"#,
+    )
+    .unwrap();
+    assert!(legacy.squash_commits);
     assert_eq!(
         back.auto_mode.integration_strategy(),
         Some(IntegrationStrategy::Rebase)
@@ -211,6 +220,7 @@ fn blocker_policy_and_auto_resolve_guardrails_enforce_strict_safety() {
         category: BlockerCategory::Ambiguity,
         severity: BlockerSeverity::ConfirmationRequired,
         title: "Choose trailing timestamp layout".to_string(),
+        brief: String::new(),
         context: "src/ui/NotificationRow.tsx".to_string(),
         impact: "Popover row alignment".to_string(),
         resume_target: ResumeTarget::NextStageWithDecision,
@@ -220,6 +230,7 @@ fn blocker_policy_and_auto_resolve_guardrails_enforce_strict_safety() {
             BlockerOption {
                 id: "opt-a".to_string(),
                 label: "Header row timestamp".to_string(),
+                effect: String::new(),
                 description: "Top header row".to_string(),
                 pros: vec!["Consistent".to_string()],
                 cons: vec!["Slightly taller".to_string()],
@@ -229,6 +240,7 @@ fn blocker_policy_and_auto_resolve_guardrails_enforce_strict_safety() {
             BlockerOption {
                 id: "opt-b".to_string(),
                 label: "Inline left timestamp".to_string(),
+                effect: String::new(),
                 description: "Inline".to_string(),
                 pros: vec!["Compact".to_string()],
                 cons: vec!["Truncates English".to_string()],

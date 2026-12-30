@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS decision_blockers (
     selected_option_id TEXT,
     custom_instruction TEXT,
     resolved_at TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    brief TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS progress_checkpoints (
@@ -140,6 +141,7 @@ CREATE TABLE IF NOT EXISTS work_item_integrations (
     strategy TEXT NOT NULL,
     target_branch TEXT NOT NULL,
     push_default_branch INTEGER NOT NULL DEFAULT 0,
+    squash_commits INTEGER NOT NULL DEFAULT 1,
     target_base_sha TEXT,
     had_conflicts INTEGER NOT NULL DEFAULT 0,
     conflict_files_json TEXT NOT NULL DEFAULT '[]',
@@ -199,6 +201,7 @@ CREATE TABLE IF NOT EXISTS import_records (
     doc_token TEXT NOT NULL,
     sheet_id TEXT NOT NULL,
     row_number INTEGER NOT NULL,
+    -- Sheet and row number at import time. For reference only: rows move, so never compare it.
     prefix TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     -- Problem numbers are reused after a delete, so a dangling id would point at another task.
@@ -211,7 +214,9 @@ CREATE TABLE IF NOT EXISTS import_records (
     status_pending INTEGER NOT NULL DEFAULT 0,
     status_attempts INTEGER NOT NULL DEFAULT 0,
     status_next_at TEXT,
-    status_result TEXT
+    status_result TEXT,
+    -- Texts of the row at import time, to recognise it after rows moved or were edited.
+    row_key TEXT
 );
 
 CREATE TABLE IF NOT EXISTS import_profiles (

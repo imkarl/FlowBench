@@ -8,7 +8,9 @@ import type {
   ResumeTarget,
   WaitExternalPayload,
 } from '../types';
-import { stageLabel } from '../utils/workItem';
+import { decisionHeading, stageLabel } from '../utils/workItem';
+import { Clamp } from './Clamp';
+import { Markdown } from './Markdown';
 import { Modal } from './Modal';
 import { Disclosure, Field } from './ui';
 
@@ -26,6 +28,8 @@ interface BlockerDecisionPanelProps {
   isSubmitting: boolean;
   isGitHubIssue?: boolean;
   isWaitingExternalSubmitting?: boolean;
+  /** Drops the card frame and heading, for a container that brings its own. */
+  bare?: boolean;
   onSubmit: (payload: DecisionPayload) => void;
   onWaitExternal?: (payload: WaitExternalPayload) => void;
 }
@@ -65,6 +69,19 @@ function defaultFollowUpComment(blockers: DecisionBlocker[]): string {
   return lines.join('\n');
 }
 
+/** Agents quote identifiers in backticks even in one-line fields. */
+function InlineCode({ text }: { text: string }) {
+  return text.split(/`([^`\n]+)`/).map((part, i) =>
+    i % 2 === 1 ? (
+      <code key={i} className="rounded bg-raised px-1 py-0.5 font-mono text-xs">
+        {part}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
+
 function ProsCons({ option }: { option: BlockerOption }) {
   if (option.pros.length === 0 && option.cons.length === 0) return null;
   return (
@@ -74,7 +91,9 @@ function ProsCons({ option }: { option: BlockerOption }) {
           <span className="text-ok" aria-label="优点">
             +
           </span>
-          {pro}
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            <InlineCode text={pro} />
+          </span>
         </li>
       ))}
       {option.cons.map((con) => (
@@ -82,10 +101,38 @@ function ProsCons({ option }: { option: BlockerOption }) {
           <span className="text-danger" aria-label="缺点">
             −
           </span>
-          {con}
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            <InlineCode text={con} />
+          </span>
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Evidence behind the question. Folded away once there is a summary to read instead. */
+function Evidence({ blocker }: { blocker: DecisionBlocker }) {
+  const [open, setOpen] = useState(false);
+  if (!blocker.context && !blocker.impact) return null;
+  const body = (
+    <div className="space-y-2">
+      {blocker.context && <Markdown text={blocker.context} />}
+      {blocker.impact && <Markdown text={`影响：${blocker.impact}`} />}
+    </div>
+  );
+  if (!blocker.brief) {
+    return (
+      <div className="mt-1.5">
+        <Clamp maxHeight={120}>{body}</Clamp>
+      </div>
+    );
+  }
+  return (
+    <div className="mt-1">
+      <Disclosure open={open} onToggle={() => setOpen((v) => !v)} title="技术依据">
+        {body}
+      </Disclosure>
+    </div>
   );
 }
 
@@ -102,9 +149,12 @@ function BlockerQuestion({
   onChoose: (optionId: string) => void;
   onNote: (note: string) => void;
 }) {
-  const [compareAll, setCompareAll] = useState(false);
+  const [detailed, setDetailed] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
   const isCustom = choice === CUSTOM;
+  const hasDetails = blocker.options.some(
+    (o) => o.description || o.pros.length > 0 || o.cons.length > 0,
+  );
 
   const optionClass = (picked: boolean) =>
     `flex cursor-pointer gap-3 px-4 py-3 transition-colors ${
@@ -120,15 +170,12 @@ function BlockerQuestion({
             {stageLabel(blocker.stage)} · {CATEGORY_LABEL[blocker.category] ?? blocker.category}
           </span>
         </h3>
-        <p className="mt-1.5 whitespace-pre-wrap text-[13px] leading-relaxed text-muted">
-          {blocker.context}
-        </p>
-        {blocker.impact && (
-          <p className="mt-1 whitespace-pre-wrap text-[13px] leading-relaxed text-muted">
-            <span className="text-faint">影响：</span>
-            {blocker.impact}
+        {blocker.brief && (
+          <p className="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-muted">
+            <InlineCode text={blocker.brief} />
           </p>
         )}
+        <Evidence blocker={blocker} />
       </div>
 
       <div
@@ -152,7 +199,7 @@ function BlockerQuestion({
               <span className="min-w-0 flex-1">
                 <span className="flex flex-wrap items-baseline justify-between gap-x-3">
                   <span className="text-[13px] font-medium text-fg">
-                    {option.label}
+                    <InlineCode text={option.label} />
                     {recommended && <span className="ml-2 text-xs text-accent">推荐</span>}
                   </span>
                   <span className="text-xs text-faint">
@@ -162,18 +209,29 @@ function BlockerQuestion({
                     </span>
                   </span>
                 </span>
-                {option.description && (
+                {option.effect && (
                   <span className="mt-0.5 block text-[13px] leading-relaxed text-muted">
-                    {option.description}
+                    <InlineCode text={option.effect} />
                   </span>
                 )}
-                {recommended && picked && blocker.recommendation_reason && (
+                {/* Without an effect the description has to stand in for it, if only its start. */}
+                {option.description && (detailed || !option.effect) && (
+                  <span
+                    className={`mt-1 text-[13px] leading-relaxed text-muted ${
+                      detailed ? 'block' : 'line-clamp-2'
+                    }`}
+                  >
+                    {option.effect && <span className="text-faint">做法：</span>}
+                    <InlineCode text={option.description} />
+                  </span>
+                )}
+                {detailed && recommended && blocker.recommendation_reason && (
                   <span className="mt-1 block text-[13px] leading-relaxed text-muted">
                     <span className="text-faint">推荐理由：</span>
-                    {blocker.recommendation_reason}
+                    <InlineCode text={blocker.recommendation_reason} />
                   </span>
                 )}
-                {(picked || compareAll) && <ProsCons option={option} />}
+                {detailed && <ProsCons option={option} />}
               </span>
             </label>
           );
@@ -191,7 +249,24 @@ function BlockerQuestion({
         </label>
       </div>
 
-      {isCustom || noteOpen ? (
+      <div className="flex gap-4 text-[13px]">
+        {hasDetails && (
+          <button
+            type="button"
+            aria-expanded={detailed}
+            onClick={() => setDetailed((v) => !v)}
+            className="fb-link"
+          >
+            {detailed ? '收起方案详情' : '方案详情'}
+          </button>
+        )}
+        {!isCustom && !noteOpen && (
+          <button type="button" onClick={() => setNoteOpen(true)} className="fb-link">
+            补充要求
+          </button>
+        )}
+      </div>
+      {(isCustom || noteOpen) && (
         <Field label={isCustom ? '你的方案' : '补充要求（可选）'}>
           <textarea
             rows={2}
@@ -202,17 +277,6 @@ function BlockerQuestion({
             className="fb-input"
           />
         </Field>
-      ) : (
-        <div className="flex gap-4 text-[13px]">
-          <button type="button" onClick={() => setNoteOpen(true)} className="fb-link">
-            补充要求
-          </button>
-          {blocker.options.length > 1 && (
-            <button type="button" onClick={() => setCompareAll((v) => !v)} className="fb-link">
-              {compareAll ? '收起对比' : '对比全部优缺点'}
-            </button>
-          )}
-        </div>
       )}
     </div>
   );
@@ -306,6 +370,7 @@ export function BlockerDecisionPanel({
   isSubmitting,
   isGitHubIssue = true,
   isWaitingExternalSubmitting = false,
+  bare = false,
   onSubmit,
   onWaitExternal,
 }: BlockerDecisionPanelProps) {
@@ -335,13 +400,13 @@ export function BlockerDecisionPanel({
     });
 
   return (
-    <section aria-label="待决策" className="fb-card border-warn/40">
-      <div className="flex items-center gap-2 border-b border-line px-5 py-3">
-        <CircleAlert className="h-4 w-4 shrink-0 text-warn" />
-        <h2 className="text-sm font-semibold text-fg">
-          {open.length > 1 ? `有 ${open.length} 个问题需要你决定` : '有一个问题需要你决定'}
-        </h2>
-      </div>
+    <section aria-label="待决策" className={bare ? '' : 'fb-card border-warn/40'}>
+      {!bare && (
+        <div className="flex items-center gap-2 border-b border-line px-5 py-3">
+          <CircleAlert className="h-4 w-4 shrink-0 text-warn" />
+          <h2 className="text-sm font-semibold text-fg">{decisionHeading(open.length)}</h2>
+        </div>
+      )}
 
       <div className="divide-y divide-line">
         {open.map((blocker) => (

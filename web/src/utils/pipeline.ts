@@ -61,6 +61,7 @@ export function toPipelineDraft(source: PipelineConfig): PipelineDraft {
       auto_mode: source.integration_policy?.auto_mode ?? 'manual',
       auto_push_default_branch: source.integration_policy?.auto_push_default_branch ?? false,
       auto_cleanup_after_merge: source.integration_policy?.auto_cleanup_after_merge ?? true,
+      squash_commits: source.integration_policy?.squash_commits ?? true,
     },
     blocker_policy: {
       auto_resolve_low_risk: source.blocker_policy?.auto_resolve_low_risk ?? false,

@@ -8,6 +8,7 @@ import { NewTaskProvider } from '../../src/components/NewTaskProvider';
 import { ToastProvider } from '../../src/components/ToastProvider';
 import { resetEventStreamHub } from '../helpers/eventStream';
 import { DashboardPage } from '../../src/pages/DashboardPage';
+import { SAMPLE_BLOCKER } from '../fixtures/workbench';
 import type { WorkItem } from '../../src/types';
 
 describe('DashboardPage', () => {
@@ -72,14 +73,109 @@ describe('DashboardPage', () => {
       expect(screen.getByText('Ambiguous retry issue')).toBeInTheDocument();
     });
 
-    expect(
-      screen.getByRole('link', { name: '去决策 #1 Ambiguous retry issue' }),
-    ).toHaveAttribute('href', '/work-items/repo1%231');
+    expect(screen.getByRole('button', { name: '去决策 #1 Ambiguous retry issue' })).toBeEnabled();
 
     await user.click(screen.getByRole('button', { name: '更多操作 #1 Ambiguous retry issue' }));
     expect(screen.queryByRole('menuitem', { name: '暂停' })).not.toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: '恢复' })).not.toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: '取消任务' })).toBeEnabled();
+
+    vi.unstubAllGlobals();
+  });
+
+  it('settles a decision in a dialog without leaving the task list', async () => {
+    const user = userEvent.setup();
+    let submitted: unknown = null;
+    const makeItem = (): WorkItem => ({
+      id: 'repo1#1',
+      source_kind: 'github_issue',
+      repo_id: 'repo1',
+      external_number: 1,
+      title: 'Ambiguous retry issue',
+      body: 'Body',
+      author: 'octocat',
+      assignees: [],
+      labels: [],
+      html_url: 'https://github.com/octocat/demo/issues/1',
+      source_state: 'open',
+      source_updated_at: '2026-12-28T00:00:00Z',
+      status: submitted ? 'queued' : 'paused_for_decision',
+      current_stage: 'analysis',
+      overall_progress: 25,
+      status_summary: '等待卡点决策',
+      open_blocker_count: submitted ? 0 : 1,
+      fix_loop_count: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_cost_usd: 0,
+      created_at: '2026-12-28T00:00:00Z',
+      updated_at: '2026-12-28T00:00:00Z',
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      let body: unknown = { repositories: [] };
+      if (url.endsWith('/work-items/repo1%231/decisions')) {
+        submitted = JSON.parse(String(init?.body));
+        body = makeItem();
+      } else if (url.endsWith('/work-items/repo1%231')) {
+        body = {
+          work_item: makeItem(),
+          stage_runs: [],
+          blockers: [{ ...SAMPLE_BLOCKER, status: submitted ? 'resolved' : 'open' }],
+          checkpoints: [],
+        };
+      } else if (url.includes('/api/v1/work-items')) {
+        body = { work_items: [makeItem()], scheduler_paused: false };
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <MemoryRouter>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/work-items/:id" element={<p>详情页</p>} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: '去决策 #1 Ambiguous retry issue' }));
+    const dialog = await screen.findByRole('dialog', { name: '有一个问题需要你决定' });
+    expect(screen.queryByText('详情页')).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('link', { name: '查看任务详情' })).toHaveAttribute(
+      'href',
+      '/work-items/repo1%231',
+    );
+    await user.click(within(dialog).getByRole('radio', { name: '方案 B：扩展为 60s 可配置窗口' }));
+
+    // Escape closes only the dialog on top, so the choice underneath survives.
+    await user.click(within(dialog).getByRole('button', { name: '等待外部回复…' }));
+    expect(screen.getByRole('dialog', { name: '等待外部回复' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '等待外部回复' })).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('radio', { name: '方案 B：扩展为 60s 可配置窗口' }),
+    ).toBeChecked();
+
+    await user.click(within(dialog).getByRole('button', { name: '确认并继续' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(submitted).toEqual({
+      decisions: [{ blocker_id: 'blk-01', selected_option_id: 'opt-b' }],
+    });
+    expect(screen.getByText('决策已提交')).toBeInTheDocument();
+    expect(screen.queryByText('详情页')).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /^去决策/ })).not.toBeInTheDocument(),
+    );
 
     vi.unstubAllGlobals();
   });
@@ -184,6 +280,7 @@ describe('DashboardPage', () => {
     });
     await user.selectOptions(repoSelect, 'repo1');
 
+    await user.clear(screen.getByLabelText('任务内容'));
     await user.type(
       screen.getByLabelText('任务内容'),
       '登录超时后无法重新请求\n点击刷新按钮无响应',

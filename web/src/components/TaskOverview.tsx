@@ -95,7 +95,7 @@ function Pending({ running, onOpenRuns }: { running: boolean; onOpenRuns: () => 
       {running ? '正在处理，完成后会显示在这里。' : '还没有结论。'}
       {running && (
         <button type="button" onClick={onOpenRuns} className="fb-link ml-1">
-          查看实时日志
+          查看 Agent 输出
         </button>
       )}
     </p>

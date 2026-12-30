@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { ImportDetail, ImportRow, UpdateImportRowsPayload } from '../../types';
+import { rowPlace } from '../../utils/imports';
 import { Clamp } from '../Clamp';
 import { Markdown } from '../Markdown';
 
@@ -42,12 +43,11 @@ export function RowList({
 }
 
 /** Where a row comes from. A long sheet name is shortened, the row number always stays visible. */
-export function RowPrefix({ row, className = '' }: { row: ImportRow; className?: string }) {
-  const split = Math.max(0, row.prefix.lastIndexOf('-L'));
+export function RowPlace({ row, className = '' }: { row: ImportRow; className?: string }) {
   return (
-    <span title={row.prefix} className={`flex min-w-0 text-faint ${className}`}>
-      <span className="truncate">{row.prefix.slice(0, split)}</span>
-      <span className="shrink-0">{row.prefix.slice(split)}</span>
+    <span title={rowPlace(row)} className={`flex min-w-0 gap-1 text-faint ${className}`}>
+      <span className="truncate">{row.sheet_name}</span>
+      <span className="shrink-0">第 {row.row_number} 行</span>
     </span>
   );
 }
@@ -55,11 +55,11 @@ export function RowPrefix({ row, className = '' }: { row: ImportRow; className?:
 /** Title of the task to create, at most two lines until it is expanded. */
 export function RowTitle({
   row,
-  showPrefix = true,
+  showPlace = true,
   expandable = true,
 }: {
   row: ImportRow;
-  showPrefix?: boolean;
+  showPlace?: boolean;
   /** Off inside links, which cannot hold a button. */
   expandable?: boolean;
 }) {
@@ -82,7 +82,7 @@ export function RowTitle({
   return (
     <div className="@container w-full min-w-0 text-[13px]">
       <div className="flex flex-col gap-x-1 @xl:flex-row">
-        {showPrefix && <RowPrefix row={row} className="@xl:max-w-72 @xl:shrink-0" />}
+        {showPlace && <RowPlace row={row} className="@xl:mr-1 @xl:max-w-72 @xl:shrink-0" />}
         <div className="min-w-0 @xl:flex-1">
           <span
             ref={textRef}

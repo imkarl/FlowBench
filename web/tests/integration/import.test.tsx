@@ -9,7 +9,7 @@ import { ImportPage } from '../../src/pages/ImportPage';
 import type { ImportDetail, ImportRow } from '../../src/types';
 
 function makeRow(n: number, patch: Partial<ImportRow> = {}): ImportRow {
-  const prefix = `【验收-L${n}】`;
+  const prefix = '【问题记录】';
   return {
     id: `r${n}`,
     sheet_id: 's1',
@@ -203,7 +203,7 @@ describe('ImportPage', () => {
     const duplicate: ImportRow['duplicate'] = {
       kind: 'similar',
       tasks: [{ id: 'repo#problem-1', title: '旧任务', status: 'queued', archived: false }],
-      title_differs: false,
+      other_rows: [],
     };
     const server = setup(
       makeDetail('duplicates', [makeRow(2, { duplicate }), makeRow(3, { duplicate }), makeRow(4)]),
@@ -214,6 +214,42 @@ describe('ImportPage', () => {
     await user.click(screen.getByRole('button', { name: '全部仍然导入' }));
     await waitFor(() => expect(next).toBeEnabled());
     expect(server.calls[0].body).toEqual({ row_ids: ['r2', 'r3'], duplicate_action: 'import' });
+  });
+
+  it('asks only about changed rows and leaves the same ones out', async () => {
+    const user = userEvent.setup();
+    const tasks = [
+      { id: 'repo#problem-1', title: '旧任务', status: 'queued' as const, archived: false },
+    ];
+    const server = setup(
+      makeDetail('duplicates', [
+        makeRow(2, {
+          duplicate: { kind: 'imported', tasks, other_rows: [] },
+          duplicate_action: 'skip',
+          skipped: true,
+        }),
+        makeRow(3, {
+          duplicate: { kind: 'same_problem', tasks, other_rows: ['验收 第 4 行'] },
+          duplicate_action: 'skip',
+          skipped: true,
+        }),
+        makeRow(4, {
+          duplicate: { kind: 'same_details', tasks, other_rows: ['验收 第 3 行'] },
+          duplicate_action: 'import',
+        }),
+      ]),
+    );
+    // The defaults are enough to go on.
+    expect(await screen.findByRole('button', { name: '下一步：导入' })).toBeEnabled();
+    expect(screen.getByText(/1 条已经导入过且内容一致/)).toBeInTheDocument();
+    expect(screen.getByText(/但复现步骤或期望表现不同/)).toHaveTextContent('验收 第 4 行也对应');
+    const last = screen.getByRole('group', { name: '如何处理 【问题记录】问题 4' });
+    expect(within(last).getByRole('button', { name: '仍然导入' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await user.click(screen.getByRole('button', { name: '全部跳过' }));
+    expect(server.calls[0].body).toEqual({ row_ids: ['r3', 'r4'], duplicate_action: 'skip' });
   });
 
   it('does not continue until every agent result is reviewed', async () => {
@@ -238,7 +274,7 @@ describe('ImportPage', () => {
     const server = setup(makeDetail('review', [row]));
     const next = await screen.findByRole('button', { name: '下一步：导入' });
     expect(next).toBeDisabled();
-    const title = screen.getByRole('textbox', { name: '【验收-L2】 标题' });
+    const title = screen.getByRole('textbox', { name: '验收 第 2 行 标题' });
     await user.clear(title);
     await user.type(title, '改过的标题');
     await user.click(screen.getByRole('button', { name: '采用' }));
@@ -272,10 +308,10 @@ describe('ImportPage', () => {
     const title = '很长的标题'.repeat(100);
     const height = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(400);
     try {
-      setup(makeDetail('rows', [makeRow(2, { task_title: `【验收-L2】${title}` })]));
+      setup(makeDetail('rows', [makeRow(2, { task_title: `【问题记录】${title}` })]));
       const text = await screen.findByText(title);
       expect(text).toHaveClass('line-clamp-2');
-      expect(screen.getByText('-L2】')).toHaveClass('shrink-0');
+      expect(screen.getByText('第 2 行')).toHaveClass('shrink-0');
       await user.click(screen.getByRole('button', { name: '展开标题' }));
       expect(text).not.toHaveClass('line-clamp-2');
       await user.click(screen.getByRole('button', { name: '收起标题' }));

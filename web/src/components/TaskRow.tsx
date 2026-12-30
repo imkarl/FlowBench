@@ -18,6 +18,7 @@ interface TaskRowProps {
   /** At least one row is selected, so every row shows its checkbox. */
   selecting: boolean;
   onToggleSelect: () => void;
+  onDecide: () => void;
   actions: WorkItemActions;
 }
 
@@ -30,16 +31,32 @@ const CONTROL_LABEL: Record<PrimaryControl, string> = {
 };
 
 /** The one action that moves this task forward; everything else lives in the menu. */
-function PrimaryAction({ item, actions }: Pick<TaskRowProps, 'item' | 'actions'>) {
+function PrimaryAction({
+  item,
+  actions,
+  onDecide,
+}: Pick<TaskRowProps, 'item' | 'actions' | 'onDecide'>) {
   const name = `${formatWorkItemRef(item)} ${item.title}`;
-  if (item.status === 'paused_for_decision' || item.status === 'awaiting_approval') {
-    const label = item.status === 'awaiting_approval' ? '去审批' : '去决策';
+  if (item.status === 'paused_for_decision') {
     return (
-      <Link to={workItemPath(item.id)} aria-label={`${label} ${name}`} className="fb-btn-secondary">
-        {label}
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-label={`去决策 ${name}`}
+        onClick={onDecide}
+        className="fb-btn-secondary"
+      >
+        去决策
         {item.open_blocker_count > 1 && (
           <span className="text-xs tabular-nums text-warn">{item.open_blocker_count}</span>
         )}
+      </button>
+    );
+  }
+  if (item.status === 'awaiting_approval') {
+    return (
+      <Link to={workItemPath(item.id)} aria-label={`去审批 ${name}`} className="fb-btn-secondary">
+        去审批
       </Link>
     );
   }
@@ -69,6 +86,7 @@ export function TaskRow({
   selected,
   selecting,
   onToggleSelect,
+  onDecide,
   actions,
 }: TaskRowProps) {
   const meta = STATUS_META[item.status];
@@ -142,7 +160,7 @@ export function TaskRow({
         <WorkspaceBadge item={item} />
       </div>
 
-      <div className="hidden w-32 shrink-0 flex-col items-end gap-1.5 md:flex">
+      <div className="hidden w-32 shrink-0 flex-col items-start md:flex">
         <StageDots item={item} />
         <span className="text-xs tabular-nums text-faint">
           {isRunning(item.status) ? `${item.overall_progress}%` : formatRelativeTime(item.updated_at)}
@@ -152,7 +170,7 @@ export function TaskRow({
 
       {/* An open menu must paint above the action cells of the rows below it. */}
       <div className="relative z-10 flex shrink-0 items-center justify-end gap-1 has-[[aria-expanded=true]]:z-30 sm:w-32">
-        <PrimaryAction item={item} actions={actions} />
+        <PrimaryAction item={item} actions={actions} onDecide={onDecide} />
         <Menu
           label={`更多操作 ${ref} ${item.title}`}
           trigger={<Ellipsis className="h-4 w-4" />}

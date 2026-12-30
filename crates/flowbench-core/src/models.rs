@@ -317,6 +317,10 @@ pub struct IntegrationPolicy {
     /// (whether merged automatically or manually).
     #[serde(default = "default_true")]
     pub auto_cleanup_after_merge: bool,
+    /// Squash multiple commits on the task branch into a single commit before integrating into
+    /// the default branch, and instruct agents to keep each task to a single commit.
+    #[serde(default = "default_true")]
+    pub squash_commits: bool,
 }
 
 impl Default for IntegrationPolicy {
@@ -325,6 +329,7 @@ impl Default for IntegrationPolicy {
             auto_mode: AutoIntegrationMode::Manual,
             auto_push_default_branch: false,
             auto_cleanup_after_merge: true,
+            squash_commits: true,
         }
     }
 }
@@ -336,6 +341,8 @@ pub struct WorkItemIntegration {
     pub target_branch: String,
     #[serde(default)]
     pub push_default_branch: bool,
+    #[serde(default = "default_true")]
+    pub squash_commits: bool,
     #[serde(default)]
     pub target_base_sha: Option<String>,
     #[serde(default)]
@@ -672,7 +679,7 @@ impl PipelineStageConfig {
     }
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -1422,6 +1429,17 @@ pub struct StageRun {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+/// Time a work item has spent in one stage, over all of its runs (retries and rework included).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageTiming {
+    pub stage: StageKind,
+    pub runs: u32,
+    /// Total length of the runs that have ended.
+    pub finished_ms: i64,
+    /// Start of the run still in progress, whose time is not part of `finished_ms`.
+    pub running_since: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockerCategory {
@@ -1522,6 +1540,11 @@ pub enum EffortRiskLevel {
 pub struct BlockerOption {
     pub id: String,
     pub label: String,
+    /// One plain sentence for the person deciding: what happens when this option is picked.
+    /// Empty for options recorded before the field existed.
+    #[serde(default)]
+    pub effect: String,
+    /// How to carry the option out. Handed to the following stages, so it stays detailed.
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -1544,6 +1567,10 @@ pub struct BlockerSpec {
     #[serde(default)]
     pub severity: BlockerSeverity,
     pub title: String,
+    /// Plain summary for the person deciding: what is wrong and what has to be settled.
+    #[serde(default)]
+    pub brief: String,
+    /// Evidence with paths and line numbers. Handed to the following stages.
     #[serde(default)]
     pub context: String,
     #[serde(default)]
@@ -1601,6 +1628,8 @@ pub struct DecisionBlocker {
     pub category: BlockerCategory,
     pub severity: BlockerSeverity,
     pub title: String,
+    /// Empty for blockers recorded before the field existed.
+    pub brief: String,
     pub context: String,
     pub impact: String,
     pub resume_target: ResumeTarget,

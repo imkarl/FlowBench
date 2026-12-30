@@ -578,7 +578,7 @@ describe('Notifications and Shared SSE', () => {
               work_item_id: 'repo1#999',
               stage_run_id: 'run-999',
               timestamp: '2026-12-29T07:01:00Z',
-              payload: { kind: 'text', title: 'UNRELATED_LOG_LINE' },
+              payload: { kind: 'stdout', title: '输出', detail: 'UNRELATED_LOG_LINE' },
             }),
           }),
         );
@@ -590,7 +590,7 @@ describe('Notifications and Shared SSE', () => {
               work_item_id: 'repo1#53',
               stage_run_id: 'run-53',
               timestamp: '2026-12-29T07:01:01Z',
-              payload: { kind: 'text', title: 'SCOPED_53_LOG_LINE' },
+              payload: { kind: 'stdout', title: '输出', detail: 'SCOPED_53_LOG_LINE' },
             }),
           }),
         );

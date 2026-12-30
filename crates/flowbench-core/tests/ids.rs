@@ -38,6 +38,11 @@ fn derives_concise_title_from_problem_description() {
     );
     assert_eq!(derive_problem_title("![](/tmp/img.png)"), "图片问题");
     assert_eq!(derive_problem_title("   \n  "), "未命名问题");
+    assert_eq!(
+        derive_problem_title("## 问题描述\n登录页白屏\n\n## 期望结果\n正常显示"),
+        "登录页白屏"
+    );
+    assert_eq!(derive_problem_title("现状\n登录页白屏"), "现状");
     let long = "a".repeat(100);
     let derived = derive_problem_title(&long);
     assert_eq!(derived.chars().count(), 80);

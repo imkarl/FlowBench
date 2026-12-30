@@ -657,9 +657,15 @@ async fn list_work_items(
     })?;
     let archived_count = state.store.count_archived_work_items()?;
     let scheduler_paused = state.store.is_scheduler_paused()?;
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    let timings = state.store.list_stage_timings(&ids)?;
     let items: Vec<Value> = items
         .iter()
-        .map(|item| work_item_with_workspace(&state, item))
+        .map(|item| {
+            let mut value = work_item_with_workspace(&state, item);
+            value["stage_timings"] = json!(timings.get(&item.id).map_or(&[][..], Vec::as_slice));
+            value
+        })
         .collect();
     Ok(Json(json!({
         "work_items": items,
@@ -1499,6 +1505,7 @@ fn sample_preview_context(general: &GeneralSettings) -> PromptRenderContext {
             current_fix_loop: 0,
             auto_resolve_low_risk: false,
             fix_summary_limit: general.fix_summary_limit,
+            squash_commits: true,
         },
         integration: flowbench_core::IntegrationContext {
             strategy: "rebase".to_string(),
@@ -1508,6 +1515,9 @@ fn sample_preview_context(general: &GeneralSettings) -> PromptRenderContext {
             conflict_files: vec![],
             git_status_summary: String::new(),
             push_default_branch: false,
+            squashed_commit_count: 0,
+            squashed_commit_subjects: vec![],
+            single_commit: true,
         },
     }
 }
