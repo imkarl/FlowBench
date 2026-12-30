@@ -1437,3 +1437,35 @@ async fn cleanup_does_not_block_on_slow_ensure_worktree_hook_and_force_deletes_f
     let wt702 = ensure_handle.await.unwrap().unwrap();
     assert!(wt702.worktree_path.exists());
 }
+
+#[tokio::test]
+async fn own_commits_keep_full_messages_and_leave_out_merged_upstream_work() {
+    let (_dir, _bare, repo) = setup_bare_and_clone().await;
+    let git = |args: &'static [&'static str]| {
+        let repo = repo.clone();
+        async move { run_git(&repo, args).await.unwrap() }
+    };
+    let base = git(&["rev-parse", "HEAD"]).await;
+
+    git(&["checkout", "-b", "task"]).await;
+    git(&["commit", "--allow-empty", "-m", "fix: first", "-m", "Why it broke.\n\nRefs #7"]).await;
+    git(&["checkout", "main"]).await;
+    git(&["commit", "--allow-empty", "-m", "feat: upstream"]).await;
+    git(&["checkout", "task"]).await;
+    git(&["merge", "--no-ff", "--no-edit", "main"]).await;
+    git(&["commit", "--allow-empty", "-m", "fix: second"]).await;
+    let head = git(&["rev-parse", "HEAD"]).await;
+
+    let commits = list_own_commits(&repo, "task", &[&base]).await.unwrap();
+    let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["fix: second", "fix: first"]);
+    assert_eq!(commits[0].sha, head);
+    assert_eq!(commits[0].body, "");
+    assert_eq!(commits[1].body, "Why it broke.\n\nRefs #7");
+
+    assert!(list_own_commits(&repo, "task", &["task"]).await.unwrap().is_empty());
+    assert_eq!(
+        existing_default_branch_refs(&repo, "main").await,
+        ["refs/heads/main", "refs/remotes/origin/main"]
+    );
+}

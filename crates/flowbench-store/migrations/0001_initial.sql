@@ -203,7 +203,15 @@ CREATE TABLE IF NOT EXISTS import_records (
     fingerprint TEXT NOT NULL,
     -- Problem numbers are reused after a delete, so a dangling id would point at another task.
     work_item_id TEXT REFERENCES work_items(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    -- Status cell that follows the task; NULL when the import did not choose a status column.
+    status_target TEXT,
+    -- Last phase to report. Pending until it was written or found not to apply.
+    status_phase TEXT,
+    status_pending INTEGER NOT NULL DEFAULT 0,
+    status_attempts INTEGER NOT NULL DEFAULT 0,
+    status_next_at TEXT,
+    status_result TEXT
 );
 
 CREATE TABLE IF NOT EXISTS import_profiles (

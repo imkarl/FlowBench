@@ -171,3 +171,55 @@ async fn reports_missing_login_and_missing_cli() {
     let missing = LarkCli::with_binary("/nonexistent/lark-cli");
     assert!(missing.workbook(DOC, SheetIdentity::User).await.is_err());
 }
+
+#[tokio::test]
+async fn replaces_exactly_one_cell_and_only_its_expected_text() {
+    let (_dir, fake, cli) = setup();
+    let (token, sheet) = first_sheet(&cli).await;
+    fake.set(
+        "cells-F3:F3",
+        r#"{"ok":true,"data":{"revision":12,"ranges":[{"col_indices":["F"],"row_indices":[3],"cells":[[{"value":"待认领"}]]}]}}"#,
+    );
+    let user = SheetIdentity::User;
+    let read = || cli.cell(&token, &sheet.sheet_id, 5, 3, user);
+    let replace = |from, to| cli.replace_cell(&token, &sheet.sheet_id, (5, 3), from, to, user);
+    let cell = read().await.unwrap();
+    assert_eq!((cell.text.as_str(), cell.revision), ("待认领", 12));
+
+    replace("验收通过", "开发中").await.unwrap();
+    assert_eq!(read().await.unwrap().text, "待认领", "no match, no change");
+    replace("待认领", "开发中").await.unwrap();
+    assert_eq!(read().await.unwrap().text, "开发中");
+    let call = fake
+        .calls()
+        .into_iter()
+        .rfind(|c| c.contains("+cells-replace"))
+        .unwrap();
+    assert_eq!(
+        call,
+        "sheets +cells-replace --spreadsheet-token DocTok1 --sheet-id s1 --range F3:F3 \
+         --find 待认领 --replacement 开发中 --match-case --match-entire-cell --as user"
+    );
+
+    let before = fake.calls().len();
+    assert!(replace("", "开发中").await.is_err());
+    assert!(replace("待认领", " ").await.is_err());
+    assert_eq!(
+        fake.calls().len(),
+        before,
+        "rejected before running anything"
+    );
+
+    fake.deny("replace");
+    assert_eq!(
+        replace("开发中", "待验收").await,
+        Err(LarkError::NoWritePermission)
+    );
+    fake.set(
+        "info",
+        r#"{"ok":true,"data":{"merged_cells":[{"range":"F2:F3"}]}}"#,
+    );
+    let merged = |row| cli.is_merged(&token, &sheet.sheet_id, 5, row, user);
+    assert!(merged(3).await.unwrap());
+    assert!(!merged(4).await.unwrap());
+}

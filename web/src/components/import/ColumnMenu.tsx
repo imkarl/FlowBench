@@ -47,6 +47,9 @@ export function ColumnMenu({
         {config.title_column === column && (
           <span className="shrink-0 rounded bg-accent/15 px-1.5 text-accent">标题</span>
         )}
+        {config.status_column === column && (
+          <span className="shrink-0 rounded bg-accent/15 px-1.5 text-accent">状态</span>
+        )}
         {roleLabel && (
           <span className="truncate rounded bg-line px-1.5 text-muted">
             {index + 1}. {roleLabel}

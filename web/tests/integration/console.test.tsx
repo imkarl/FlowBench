@@ -372,6 +372,33 @@ describe('task detail', () => {
     expect(result.getByLabelText('通过')).toBeInTheDocument();
   });
 
+  const RUNS_WITH_REPRODUCTION = [
+    run('a1', 'analysis', { ...ANALYSIS, reproduction_steps: ['1. 并发请求 100 次', '查看统计'] }),
+    run('i1', 'implement', { summary: '已改为原子计数' }),
+  ];
+
+  it('falls back to the reproduction steps for manual verification', async () => {
+    RESPONSES['/work-items/r1%235'] = detail(
+      { status: 'completed' },
+      { stage_runs: RUNS_WITH_REPRODUCTION },
+    );
+    renderConsole('/work-items/r1%235');
+    const steps = within(await screen.findByRole('region', { name: '人工验证步骤' }));
+    expect(steps.getByText('来自问题的复现步骤')).toBeInTheDocument();
+    expect(steps.getByText('并发请求 100 次')).toBeInTheDocument();
+    expect(steps.getAllByRole('listitem')).toHaveLength(2);
+  });
+
+  it('shows no manual verification steps before the fix is done', async () => {
+    RESPONSES['/work-items/r1%235'] = detail(
+      { status: 'verifying' },
+      { stage_runs: RUNS_WITH_REPRODUCTION },
+    );
+    renderConsole('/work-items/r1%235');
+    expect(await screen.findByRole('region', { name: '实施与验证' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: '人工验证步骤' })).not.toBeInTheDocument();
+  });
+
   it('does not present an older review as the verdict on reworked code', async () => {
     RESPONSES['/work-items/r1%235'] = detail(
       { status: 'verifying' },

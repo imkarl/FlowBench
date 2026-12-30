@@ -42,11 +42,20 @@ flowbench cancel <work_item_id|--all>  # 取消任务（保留全部记录与恢
 
 在任务页点击「从表格导入」，粘贴飞书表格或知识库表格的链接，按步骤选择工作表和列、筛选、处理重复与信息不全的问题，确认后批量创建任务。标题带有 `【工作表名-L行号】` 前缀，任务列表中的「飞书表格」标识可直接打开来源工作表。
 
-读取依赖飞书官方命令行工具 `lark-cli`，全程只读，不会修改文档：
+选择列时可以指定「状态列」（默认按表头识别，也可以改选其他列或不回写）。之后 FlowBench 会更新任务所在行的状态：
+
+| 时机 | 仅当前值为 | 改为 |
+| --- | --- | --- |
+| 任务开始处理 | 待认领、验收未通过 | 开发中 |
+| 代码合入默认分支 | 开发中、待认领、验收未通过 | 待验收 |
+
+当前值不在表中、表头变了，或者找不到导入时的那一行，都不会修改，原因显示在任务详情的来源卡片中，处理后可以重试。除状态列外不会修改文档的其他内容。
+
+访问飞书依赖官方命令行工具 `lark-cli`，回写状态还要求账号有该文档的编辑权限：
 
 ```bash
 npm install -g @larksuite/cli
-lark-cli auth login --scope "sheets:spreadsheet.meta:read sheets:spreadsheet:read wiki:node:retrieve wiki:node:read docs:document.media:download"
+lark-cli auth login --scope "sheets:spreadsheet.meta:read sheets:spreadsheet:read sheets:spreadsheet:write_only wiki:node:retrieve wiki:node:read docs:document.media:download"
 ```
 
 下载截图还要求账号有该文档的导出权限；没有权限时可以不带图片导入。

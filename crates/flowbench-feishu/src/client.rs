@@ -24,8 +24,8 @@ const MAX_CHARS_PER_READ: &str = "8000000";
 const MAX_ROWS: u32 = 20_000;
 const MAX_COLUMNS: u32 = 200;
 
-/// Scopes needed to read sheets and download their images, and nothing that can write.
-const LOGIN_COMMAND: &str = "lark-cli auth login --scope \"sheets:spreadsheet.meta:read sheets:spreadsheet:read wiki:node:retrieve wiki:node:read docs:document.media:download\"";
+/// Scopes needed to read sheets, download their images, and update the status column.
+const LOGIN_COMMAND: &str = "lark-cli auth login --scope \"sheets:spreadsheet.meta:read sheets:spreadsheet:read sheets:spreadsheet:write_only wiki:node:retrieve wiki:node:read docs:document.media:download\"";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LarkError {
@@ -41,11 +41,13 @@ pub enum LarkError {
     NoReadPermission,
     #[error("当前身份没有该文档的导出权限，无法下载图片。请让文档所有者开通，或切换读取身份")]
     NoExportPermission,
+    #[error("当前身份没有编辑该文档的权限，无法修改状态。请让文档所有者授权")]
+    NoWritePermission,
     #[error("文档不存在或已删除")]
     NotFound,
-    #[error("读取飞书超时，请稍后重试")]
+    #[error("访问飞书超时，请稍后重试")]
     Timeout,
-    #[error("读取飞书失败：{0}")]
+    #[error("访问飞书失败：{0}")]
     Other(String),
 }
 
@@ -73,7 +75,22 @@ pub struct Workbook {
     pub sheets: Vec<SheetSummary>,
 }
 
-/// Runs a fixed set of read-only `lark-cli` commands.
+/// A single cell as it is right now, without values borrowed from merged neighbours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellValue {
+    pub text: String,
+    /// Document revision the value belongs to; it grows with every edit.
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Download,
+    Write,
+}
+
+/// Runs a fixed set of `lark-cli` commands: reads, and replacing the exact text of one cell.
 #[derive(Debug, Clone, Default)]
 pub struct LarkCli {
     binary: Option<PathBuf>,
@@ -188,9 +205,7 @@ impl LarkCli {
         sheet: &SheetSummary,
         identity: SheetIdentity,
     ) -> Result<SheetData, LarkError> {
-        if !is_safe_token(doc_token) || !is_safe_token(&sheet.sheet_id) {
-            return Err(LarkError::Other("文档标识无效".to_string()));
-        }
+        check_tokens(doc_token, &sheet.sheet_id)?;
         if sheet.row_count > MAX_ROWS {
             return Err(LarkError::Other(format!(
                 "工作表有 {} 行，超过 {MAX_ROWS} 行的上限",
@@ -339,6 +354,117 @@ impl LarkCli {
             .collect())
     }
 
+    pub async fn cell(
+        &self,
+        doc_token: &str,
+        sheet_id: &str,
+        column: usize,
+        row: u32,
+        identity: SheetIdentity,
+    ) -> Result<CellValue, LarkError> {
+        check_tokens(doc_token, sheet_id)?;
+        let address = format!("{}{row}", column_letters(column));
+        let data = self
+            .read(
+                &[
+                    "sheets",
+                    "+cells-get",
+                    "--spreadsheet-token",
+                    doc_token,
+                    "--sheet-id",
+                    sheet_id,
+                    "--range",
+                    &format!("{address}:{address}"),
+                    "--include",
+                    "value",
+                    "--as",
+                    identity.as_str(),
+                ],
+                None,
+            )
+            .await?;
+        let mut chunk = parse_cells(&data, column + 1);
+        let cell = chunk
+            .rows
+            .remove(&row)
+            .and_then(|mut cells| cells.pop())
+            .ok_or_else(|| LarkError::Other(format!("没有读到单元格 {address}")))?;
+        Ok(CellValue {
+            text: cell.text,
+            revision: chunk.revision,
+        })
+    }
+
+    /// Whether a cell shares its value with others, so that changing it would change them too.
+    pub async fn is_merged(
+        &self,
+        doc_token: &str,
+        sheet_id: &str,
+        column: usize,
+        row: u32,
+        identity: SheetIdentity,
+    ) -> Result<bool, LarkError> {
+        check_tokens(doc_token, sheet_id)?;
+        let merges = self.read_merges(doc_token, sheet_id, identity).await?;
+        Ok(merges.iter().any(|range| {
+            let Some((Some(start), Some(end))) = range
+                .split_once(':')
+                .map(|(a, b)| (parse_address(a), parse_address(b)))
+            else {
+                return false;
+            };
+            (start.0..=end.0).contains(&column) && (start.1..=end.1).contains(&row)
+        }))
+    }
+
+    /// Changes one cell from `expected` to `replacement`. Feishu compares the whole cell itself,
+    /// so a value somebody else entered meanwhile is never overwritten. A cell that does not match
+    /// is not an error: read it again to learn what happened.
+    pub async fn replace_cell(
+        &self,
+        doc_token: &str,
+        sheet_id: &str,
+        (column, row): (usize, u32),
+        expected: &str,
+        replacement: &str,
+        identity: SheetIdentity,
+    ) -> Result<(), LarkError> {
+        check_tokens(doc_token, sheet_id)?;
+        // An empty search text or a missing range would reach far beyond the one cell.
+        if row == 0
+            || [expected, replacement]
+                .iter()
+                .any(|t| t.trim().is_empty() || t.starts_with('-'))
+        {
+            return Err(LarkError::Other("要修改的单元格内容无效".to_string()));
+        }
+        let address = format!("{}{row}", column_letters(column));
+        self.run(
+            &[
+                "sheets",
+                "+cells-replace",
+                "--spreadsheet-token",
+                doc_token,
+                "--sheet-id",
+                sheet_id,
+                "--range",
+                &format!("{address}:{address}"),
+                "--find",
+                expected,
+                "--replacement",
+                replacement,
+                "--match-case",
+                "--match-entire-cell",
+                "--as",
+                identity.as_str(),
+            ],
+            None,
+            Access::Write,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Downloads one image. The command checks the document's export permission first; when that
     /// is denied the error is returned as is instead of falling back to the preview endpoint.
     pub async fn download_image(
@@ -375,8 +501,22 @@ impl LarkCli {
         Err(LarkError::Other("下载完成但没有得到文件".to_string()))
     }
 
-    /// Runs a command and returns its `data`.
     async fn read(&self, args: &[&str], cwd: Option<&Path>) -> Result<Value, LarkError> {
+        let access = if args[1] == "+media-download" {
+            Access::Download
+        } else {
+            Access::Read
+        };
+        self.run(args, cwd, access).await
+    }
+
+    /// Runs a command and returns its `data`.
+    async fn run(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+        access: Access,
+    ) -> Result<Value, LarkError> {
         let timeout = if cwd.is_some() {
             DOWNLOAD_TIMEOUT
         } else {
@@ -384,7 +524,7 @@ impl LarkCli {
         };
         let mut json = self.run_json(args, cwd, timeout).await?;
         if json["ok"].as_bool() != Some(true) {
-            return Err(classify_error(&json, args[1] == "+media-download"));
+            return Err(classify_error(&json, access));
         }
         Ok(json["data"].take())
     }
@@ -444,7 +584,20 @@ impl LarkCli {
     }
 }
 
-fn classify_error(json: &Value, downloading: bool) -> LarkError {
+fn check_tokens(doc_token: &str, sheet_id: &str) -> Result<(), LarkError> {
+    if is_safe_token(doc_token) && is_safe_token(sheet_id) {
+        Ok(())
+    } else {
+        Err(LarkError::Other("文档标识无效".to_string()))
+    }
+}
+
+fn classify_error(json: &Value, access: Access) -> LarkError {
+    let denied = match access {
+        Access::Read => LarkError::NoReadPermission,
+        Access::Download => LarkError::NoExportPermission,
+        Access::Write => LarkError::NoWritePermission,
+    };
     let error = &json["error"];
     let kind = error["type"].as_str().unwrap_or("");
     let subtype = error["subtype"].as_str().unwrap_or("");
@@ -453,16 +606,9 @@ fn classify_error(json: &Value, downloading: bool) -> LarkError {
     match (kind, subtype) {
         ("authentication", _) => LarkError::NotLoggedIn,
         (_, s) if s.contains("scope") => LarkError::MissingScope(message.to_string()),
-        ("authorization", _) if downloading => LarkError::NoExportPermission,
-        ("authorization", _) => LarkError::NoReadPermission,
+        ("authorization", _) => denied,
         _ if lower.contains("not found") => LarkError::NotFound,
-        _ if lower.contains("permission") || lower.contains("forbidden") => {
-            if downloading {
-                LarkError::NoExportPermission
-            } else {
-                LarkError::NoReadPermission
-            }
-        }
+        _ if lower.contains("permission") || lower.contains("forbidden") => denied,
         _ => LarkError::Other(message.chars().take(300).collect()),
     }
 }
@@ -474,10 +620,10 @@ mod tests {
 
     #[test]
     fn errors_map_to_what_the_user_can_do() {
-        let err = |kind: &str, subtype: &str, message: &str, downloading: bool| {
+        let err = |kind: &str, subtype: &str, message: &str, access: Access| {
             classify_error(
                 &json!({"ok": false, "error": {"type": kind, "subtype": subtype, "message": message}}),
-                downloading,
+                access,
             )
         };
         assert_eq!(
@@ -485,7 +631,7 @@ mod tests {
                 "authentication",
                 "token_missing",
                 "need_user_authorization",
-                false
+                Access::Read
             ),
             LarkError::NotLoggedIn
         );
@@ -494,16 +640,20 @@ mod tests {
                 "authorization",
                 "permission_denied",
                 "no export permission",
-                true
+                Access::Download
             ),
             LarkError::NoExportPermission
         );
         assert_eq!(
-            err("authorization", "permission_denied", "x", false),
+            err("authorization", "permission_denied", "x", Access::Read),
             LarkError::NoReadPermission
         );
         assert_eq!(
-            err("api", "server_error", "msg=record not found", false),
+            err("authorization", "permission_denied", "x", Access::Write),
+            LarkError::NoWritePermission
+        );
+        assert_eq!(
+            err("api", "server_error", "msg=record not found", Access::Read),
             LarkError::NotFound
         );
         assert!(matches!(
@@ -511,12 +661,12 @@ mod tests {
                 "authorization",
                 "missing_scope",
                 "sheets:spreadsheet:read",
-                false
+                Access::Read
             ),
             LarkError::MissingScope(_)
         ));
         assert!(matches!(
-            err("api", "server_error", "boom", false),
+            err("api", "server_error", "boom", Access::Read),
             LarkError::Other(_)
         ));
     }

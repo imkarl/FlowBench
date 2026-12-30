@@ -32,11 +32,12 @@ use flowbench_core::{
     resolve_commit_conventions, spec_candidate_key, stage_output_json_schema, upload_file_age,
 };
 use flowbench_git::{
-    ExternalMergeCheck, LandOutcome, WorktreeDiff, abort_worktree_integration,
+    CommitInfo, ExternalMergeCheck, LandOutcome, WorktreeDiff, abort_worktree_integration,
     check_branch_merged_into_default, cleanup_worktree_and_branch, collect_commit_range_diff,
-    collect_diff, ensure_worktree_for_source, format_hydration_summary, head_commit_sha,
-    hydrate_worktree, is_commit_on_remote_default_branch, is_merge_in_progress,
-    is_path_targeting_main_repo, is_rebase_in_progress, land_worktree_to_default_branch,
+    collect_diff, ensure_worktree_for_source, existing_default_branch_refs,
+    find_rewritten_commits, format_hydration_summary, head_commit_sha, hydrate_worktree, is_ancestor, is_commit_ancestor_of_default,
+    is_commit_on_remote_default_branch, is_merge_in_progress, is_path_targeting_main_repo,
+    is_rebase_in_progress, land_worktree_to_default_branch, list_own_commits,
     prepare_worktree_integration, push_branch, push_commit_to_remote_branch,
     push_default_branch_only, read_repo_commit_conventions, read_repo_conventions,
     remove_path_blocking, verify_worktree_ready_to_land, worktree_uncommitted_files,
@@ -54,6 +55,15 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
 pub mod imports;
+mod sheet_status;
+
+/// The commits a work item produced, newest first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkItemCommits {
+    /// `<default_branch>` or `origin/<default_branch>` once it contains these commits.
+    pub merged_into: Option<String>,
+    pub commits: Vec<CommitInfo>,
+}
 
 const MAX_REPLAY_EVENTS: usize = 500;
 const MAX_AUTO_INTEGRATE_BRANCH_MOVED_RETRIES: u32 = 5;
@@ -3451,6 +3461,91 @@ impl Orchestrator {
         ))
     }
 
+    /// Lists the commits a work item produced. Once `merged_into` is set, these are the ones found
+    /// on the default branch now, even if it has been rebased since they landed.
+    pub async fn get_work_item_commits(&self, work_item_id: &str) -> OrchResult<WorkItemCommits> {
+        let item = self.store.get_work_item(work_item_id)?;
+        let repo = self.store.get_repository(&item.repo_id)?;
+        let integration = self.store.get_work_item_integration(work_item_id)?;
+        let local_repo = Path::new(&repo.local_repo_path);
+
+        // The live worktree HEAD wins over the recorded one, which lags behind manual commits.
+        let live_head = match item.worktree_path.as_deref().map(Path::new) {
+            Some(wt) if wt.exists() => head_commit_sha(wt).await.ok(),
+            _ => None,
+        };
+        let verified_head = integration
+            .as_ref()
+            .and_then(|i| i.verified_head_sha.clone());
+        let Some(head) = live_head
+            .or_else(|| item.head_commit_sha.clone())
+            .or_else(|| verified_head.clone())
+        else {
+            return Ok(WorkItemCommits::default());
+        };
+
+        // Where the work starts, most precise first. A later range is only used when the earlier
+        // ones are empty, e.g. because the default branch already contains the work.
+        let default_refs = existing_default_branch_refs(local_repo, &repo.default_branch).await;
+        let base = item.base_commit_sha.as_deref();
+        let mut ranges: Vec<Vec<&str>> = Vec::new();
+        if verified_head.as_deref() == Some(head.as_str())
+            && let Some(target_base) = integration
+                .as_ref()
+                .and_then(|i| i.target_base_sha.as_deref())
+        {
+            ranges.push(vec![target_base]);
+        }
+        if !default_refs.is_empty() {
+            ranges.push(default_refs.iter().map(String::as_str).chain(base).collect());
+        }
+        ranges.extend(base.map(|b| vec![b]));
+
+        let mut commits = Vec::new();
+        for exclude in &ranges {
+            commits = list_own_commits(local_repo, &head, exclude).await?;
+            if !commits.is_empty() {
+                break;
+            }
+        }
+        // An Agent may rebase again while verifying, onto work that landed after `target_base_sha`
+        // was recorded. Everything from there on down belongs to other work items.
+        let landed_heads = self.store.list_verified_head_shas(&item.repo_id)?;
+        if let Some(end) = commits
+            .iter()
+            .skip(1)
+            .position(|c| landed_heads.contains(&c.sha))
+        {
+            commits.truncate(end + 1);
+        }
+        if commits.is_empty() {
+            return Ok(WorkItemCommits::default());
+        }
+
+        let mut merged_into =
+            is_commit_ancestor_of_default(local_repo, &repo.default_branch, &head).await;
+        if merged_into.is_none() {
+            for target_ref in &default_refs {
+                if let Some(current) =
+                    find_rewritten_commits(local_repo, target_ref, &commits).await?
+                {
+                    commits = current;
+                    merged_into = Some(
+                        target_ref
+                            .trim_start_matches("refs/heads/")
+                            .trim_start_matches("refs/remotes/")
+                            .to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(WorkItemCommits {
+            merged_into,
+            commits,
+        })
+    }
+
     pub async fn deliver_work_item(
         &self,
         work_item_id: &str,
@@ -4532,6 +4627,7 @@ impl Orchestrator {
                         max_fix_loops: pipeline.max_fix_loops,
                         current_fix_loop: latest_item.fix_loop_count.max(0) as u32,
                         auto_resolve_low_risk: pipeline.blocker_policy.auto_resolve_low_risk,
+                        fix_summary_limit: general.fix_summary_limit,
                     },
                     integration: stage_integration_ctx,
                 };
@@ -4558,7 +4654,7 @@ impl Orchestrator {
                     rendered_prompt.push_str(&mid_stage_handoff_md);
                 }
 
-                let schema_json = stage_output_json_schema(stage);
+                let schema_json = stage_output_json_schema(stage, general.fix_summary_limit);
                 let prev_sid = if tried_candidate_keys.is_empty() && !has_mid_stage_handoff {
                     last_same_agent_session
                         .as_ref()
@@ -5270,11 +5366,13 @@ impl Orchestrator {
                                 res.diagnostics.last_explicit_progress_step.as_deref(),
                                 &uncommitted_files,
                                 needs_git_commit,
+                                general.fix_summary_limit,
                             )
                         } else {
                             render_auto_finalize_prompt(
                                 stage,
                                 res.diagnostics.rejected_structured_output.as_deref(),
+                                general.fix_summary_limit,
                             )
                         };
                         let finalize_artifact_dir = artifact_dir.join("finalize");
@@ -6300,7 +6398,7 @@ impl Orchestrator {
         let short_sha = &verified_sha[..verified_sha.len().min(8)];
 
         // Check if local default_branch is already at verified_sha and we are only retrying push
-        let already_landed_locally = tokio::process::Command::new("git")
+        let default_sha_before = tokio::process::Command::new("git")
             .args([
                 "rev-parse",
                 "--verify",
@@ -6311,9 +6409,8 @@ impl Orchestrator {
             .await
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .as_deref()
-            == Some(verified_sha);
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let already_landed_locally = default_sha_before.as_deref() == Some(verified_sha);
 
         let outcome = if already_landed_locally && integration.push_default_branch {
             match push_default_branch_only(local_repo, &integration.target_branch).await {
@@ -6366,6 +6463,15 @@ impl Orchestrator {
                 auto_merged_files,
             } => {
                 integration.last_error = None;
+                // The Agent may have rebased onto a newer default branch than the one prepared;
+                // the recorded base must not leave other landed work in this item's range.
+                if let (Some(before), Some(base)) = (
+                    default_sha_before.filter(|sha| *sha != landed_sha),
+                    integration.target_base_sha.as_deref(),
+                ) && is_ancestor(local_repo, base, &before).await
+                {
+                    integration.target_base_sha = Some(before);
+                }
                 let _ = self.store.upsert_work_item_integration(integration);
                 let _ = self.store.update_work_item_head_sha(work_item_id, &landed_sha);
                 let landed_short = &landed_sha[..landed_sha.len().min(8)];

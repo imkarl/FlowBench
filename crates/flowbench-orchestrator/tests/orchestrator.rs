@@ -654,6 +654,28 @@ async fn rebase_with_conflict_agent_reject_back_to_implement_and_local_land_flow
     // Even after worktree cleanup, get_work_item_diff falls back cleanly to commit-range diff!
     let post_clean_diff = orch.get_work_item_diff(&wi5.id).await.unwrap();
     assert!(post_clean_diff.diff_text.contains("fixed issue #5"));
+
+    // The listed commits are the rebased ones on main, without the upstream commit below them.
+    let landed = orch.get_work_item_commits(&wi5.id).await.unwrap();
+    assert_eq!(landed.merged_into.as_deref(), Some("main"));
+    assert_eq!(landed.commits[0].sha, main_after);
+    assert!(landed.commits.iter().all(|c| c.sha != main_before));
+    assert!(landed.commits.iter().all(|c| c.subject != "feat: upstream conflict"));
+
+    // Rewriting main gives the commit a new hash, which is the one to show from then on.
+    run_git_cmd(&local_repo, &["commit", "--amend", "-m", &landed.commits[0].subject, "-m", "Rewritten"]).await;
+    let rewritten_head = run_git_cmd(&local_repo, &["rev-parse", "main"]).await;
+    assert_ne!(rewritten_head, main_after);
+    let rewritten = orch.get_work_item_commits(&wi5.id).await.unwrap();
+    assert_eq!(rewritten.merged_into.as_deref(), Some("main"));
+    assert_eq!(rewritten.commits.len(), landed.commits.len());
+    assert_eq!(rewritten.commits[0].sha, rewritten_head);
+
+    // Without a counterpart the hashes from landing are kept, and not claimed to be on main.
+    run_git_cmd(&local_repo, &["reset", "--hard", &main_before]).await;
+    let dropped = orch.get_work_item_commits(&wi5.id).await.unwrap();
+    assert_eq!(dropped.merged_into, None);
+    assert_eq!(dropped.commits, landed.commits);
 }
 
 #[tokio::test]
@@ -862,6 +884,10 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
     let wt11_path = done11.worktree_path.clone().unwrap();
     assert!(Path::new(&wt11_path).exists());
 
+    let commits11 = orch.get_work_item_commits(&wi11.id).await.unwrap();
+    assert_eq!(commits11.merged_into.as_deref(), Some("main"));
+    assert!(!commits11.commits.is_empty());
+
     // On-demand cleanup_work_item cleans up worktree, branch, and temp artifacts
     let clean11 = orch.cleanup_work_item(&wi11.id, false).await.unwrap();
     assert!(clean11.worktree_removed);
@@ -900,6 +926,13 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
     let br12 = awaiting12.branch_name.clone().unwrap();
     assert!(Path::new(&wt12_path).exists());
 
+    let pending12 = orch.get_work_item_commits(&wi12.id).await.unwrap();
+    assert_eq!(pending12.merged_into, None);
+    assert_eq!(
+        pending12.commits[0].sha,
+        run_git_cmd(&local_repo, &["rev-parse", &br12]).await
+    );
+
     // Before merging, reconciler MUST NOT touch wi12
     let none_reconciled = orch.reconcile_manually_merged_work_items().await.unwrap();
     assert!(none_reconciled.is_empty());
@@ -915,6 +948,11 @@ async fn auto_rebase_auto_merge_and_external_manual_merge_cleanup_end_to_end() {
     assert!(reconciled[0].worktree_removed);
     assert!(reconciled[0].branch_deleted);
     assert!(!reconciled[0].temp_dirs_removed.is_empty());
+
+    // Same commits after the merge and with the branch gone, now found on main
+    let merged12 = orch.get_work_item_commits(&wi12.id).await.unwrap();
+    assert_eq!(merged12.merged_into.as_deref(), Some("main"));
+    assert_eq!(merged12.commits, pending12.commits);
 
     let final12 = store.get_work_item(&wi12.id).unwrap();
     assert_eq!(final12.status, WorkItemStatus::Completed);

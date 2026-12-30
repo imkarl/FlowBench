@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Image, Paperclip, RefreshCw } from 'lucide-react';
 import { api } from '../../api';
 import type { ImportSession, ImportSheetConfig, SheetCell } from '../../types';
-import { columnLetter, isConfigured, matchingRows } from '../../utils/imports';
+import { columnLetter, headerLabel, isConfigured, matchingRows } from '../../utils/imports';
 import { Pagination } from '../Pagination';
 import { useToast } from '../ToastProvider';
 import { Skeleton, Switch } from '../ui';
@@ -15,6 +15,7 @@ const emptyConfig = (sheetId: string, headerRow = 1): ImportSheetConfig => ({
   title_column: null,
   fields: [],
   filters: [],
+  status_column: null,
 });
 
 export function ColumnsStep({
@@ -180,6 +181,27 @@ export function ColumnsStep({
               />
               行
             </label>
+            <label className="inline-flex items-center gap-2 text-muted">
+              状态列
+              <select
+                aria-label="状态列"
+                value={config.status_column ?? ''}
+                onChange={(e) =>
+                  replace({
+                    ...config,
+                    status_column: e.target.value === '' ? null : Number(e.target.value),
+                  })
+                }
+                className="fb-select w-auto max-w-56"
+              >
+                <option value="">不回写</option>
+                {Array.from({ length: data.column_count }, (_, column) => (
+                  <option key={column} value={column}>
+                    {columnLetter(column)} · {headerLabel(data, config, column)}
+                  </option>
+                ))}
+              </select>
+            </label>
             <button
               type="button"
               disabled={refreshing}
@@ -190,6 +212,12 @@ export function ColumnsStep({
               重新读取
             </button>
           </div>
+          {typeof config.status_column === 'number' && (
+            <p className="text-xs text-faint">
+              任务开始处理时，「{headerLabel(data, config, config.status_column)}
+              」列会从「待认领」或「验收未通过」改为「开发中」；合入默认分支后改为「待验收」。其他取值不会改动。
+            </p>
+          )}
 
           <div className="fb-card max-h-[62vh] overflow-auto">
             <table className="border-separate border-spacing-0 text-left text-[13px]">

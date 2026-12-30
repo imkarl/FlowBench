@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -553,6 +553,15 @@ describe('SettingsPage and ReposPage', () => {
     });
     expect(putPayloads[1].default_commit_conventions).toBeNull();
     expect(textarea).toHaveValue('');
+
+    // The length of fix summaries is set in the same section
+    const limit = screen.getByLabelText('修复总结的字数上限');
+    expect(limit).toHaveValue(100);
+    fireEvent.change(limit, { target: { value: '60' } });
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(putPayloads[2]?.fix_summary_limit).toBe(60);
+    });
 
     vi.unstubAllGlobals();
   });

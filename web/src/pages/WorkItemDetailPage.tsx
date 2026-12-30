@@ -31,6 +31,8 @@ import { SourceBadge } from '../components/SourceBadge';
 import { StageStepper } from '../components/StageStepper';
 import { StreamLogViewer } from '../components/StreamLogViewer';
 import {
+  FixCard,
+  ManualVerificationCard,
   ResultCard,
   RootCauseCard,
   SolutionCard,
@@ -334,7 +336,9 @@ function TaskDetail({
 
           {tab === 'overview' && (
             <ImagePreviewProvider>
-              <SourceCard item={item} />
+              <FixCard detail={detail} />
+              <ManualVerificationCard detail={detail} />
+              <SourceCard item={item} sheetStatus={detail.sheet_status} />
               <RootCauseCard runs={stageRuns} onOpenRuns={openRuns} />
               <SolutionCard runs={stageRuns} onOpenRuns={openRuns} />
               <ResultCard runs={stageRuns} />

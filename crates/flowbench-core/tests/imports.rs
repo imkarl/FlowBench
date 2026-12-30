@@ -83,6 +83,7 @@ fn import_row(data: &SheetData, row: u32) -> ImportRow {
         sheet_name: data.sheet_name.clone(),
         row_number: row,
         fingerprint: content.fingerprint_source(),
+        status_ref: None,
         incomplete: incomplete_reasons(&content),
         images: content
             .images()
@@ -359,4 +360,81 @@ fn attachment_names_are_not_repeated_and_blank_rows_are_dropped() {
         cells: vec![cell(""), cell(""), cell(""), cell(""), people(&["@甲"])],
     };
     assert_eq!(extract_row_content(&unrelated, &cfg), None);
+}
+
+#[test]
+fn only_known_status_values_may_be_replaced() {
+    use SheetStatusPhase::*;
+    assert_eq!(InProgress.target(), "开发中");
+    assert_eq!(InProgress.replaceable(), ["待认领", "验收未通过"]);
+    assert_eq!(ReadyForAcceptance.target(), "待验收");
+    assert_eq!(
+        ReadyForAcceptance.replaceable(),
+        ["开发中", "待认领", "验收未通过"]
+    );
+
+    let phase = SheetStatusPhase::for_work_item;
+    assert_eq!(phase(WorkItemStatus::Preparing), Some(InProgress));
+    assert_eq!(phase(WorkItemStatus::Implementing), Some(InProgress));
+    assert_eq!(phase(WorkItemStatus::Completed), Some(ReadyForAcceptance));
+    for status in [
+        WorkItemStatus::Queued,
+        WorkItemStatus::PausedForDecision,
+        WorkItemStatus::AwaitingApproval,
+        WorkItemStatus::Delivered,
+        WorkItemStatus::Failed,
+        WorkItemStatus::Cancelled,
+    ] {
+        assert_eq!(phase(status), None, "{status:?}");
+    }
+}
+
+#[test]
+fn the_status_row_is_found_by_content_not_by_number() {
+    let row = |row: u32, title: &str, steps: &str| SheetRow {
+        row,
+        cells: vec![cell(title), cell(steps)],
+    };
+    let with = |rows: Vec<SheetRow>| SheetData { rows, ..sheet() };
+    let config = ImportSheetConfig {
+        status_column: Some(5),
+        ..suggest_sheet_config(&sheet(), 1)
+    };
+    let print = |c: &ImportRowContent| c.fingerprint_source();
+    let content = extract_row_content(&row(3, "列表为空", "断网"), &config).unwrap();
+    let expected = SheetStatusRef {
+        column: 5,
+        header: "状态".into(),
+        fingerprint: print(&content),
+        title: content.title.clone(),
+        config,
+    };
+    let find = |rows| locate_status_row(&with(rows), &expected, 3, print);
+
+    assert_eq!(find(vec![row(3, "列表为空", "断网")]), Some(3));
+    let moved = vec![row(3, "新插入的问题", "x"), row(4, "列表为空", "断网")];
+    assert_eq!(find(moved), Some(4));
+    let edited = vec![row(3, "列表为空", "断网后重试")];
+    assert_eq!(find(edited), Some(3), "a unique title is enough");
+
+    let twice = vec![row(4, "列表为空", "断网"), row(5, "列表为空", "断网")];
+    assert_eq!(find(twice), None, "ambiguous content");
+    let titles = vec![row(3, "列表为空", "a"), row(4, "列表为空", "b")];
+    assert_eq!(find(titles), None, "ambiguous title");
+    assert_eq!(find(vec![row(3, "另一个问题", "断网")]), None);
+}
+
+#[test]
+fn suggests_the_status_column_by_its_header() {
+    assert_eq!(suggest_sheet_config(&sheet(), 1).status_column, Some(5));
+    let mut data = sheet();
+    data.rows[0].cells[4] = cell("网络状态");
+    assert_eq!(
+        suggest_sheet_config(&data, 1).status_column,
+        Some(5),
+        "an exact header wins"
+    );
+    data.rows[0].cells[4] = cell("指派给");
+    data.rows[0].cells[5] = cell("备注");
+    assert_eq!(suggest_sheet_config(&data, 1).status_column, None);
 }

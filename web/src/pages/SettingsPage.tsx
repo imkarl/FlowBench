@@ -23,6 +23,7 @@ import {
   COMMIT_CONVENTION_PRESETS,
   COMMIT_CONVENTIONS_PRIORITY_HINT,
 } from '../utils/commitConventions';
+import { DEFAULT_FIX_SUMMARY_LIMIT } from '../utils/fixSummary';
 
 type SectionId = 'general' | 'notifications' | 'proxy' | 'server' | 'doctor';
 
@@ -58,6 +59,7 @@ function toDraft(general: GeneralSettings): GeneralDraft {
     agent_proxy: general.agent_proxy ?? { mode: 'system' },
     agent_proxy_overrides: general.agent_proxy_overrides ?? {},
     default_commit_conventions: general.default_commit_conventions ?? null,
+    fix_summary_limit: general.fix_summary_limit ?? DEFAULT_FIX_SUMMARY_LIMIT,
   };
   delete draft.notifications;
   return draft;
@@ -179,6 +181,21 @@ export function SettingsPage() {
                 onChange={(e) => patch({ max_concurrency: Number(e.target.value) })}
                 className="fb-input w-20"
               />
+            </SettingRow>
+            <SettingRow
+              title="修复总结的字数上限"
+              description="20–500 字，一个英文单词或一个路径算 1 个字；之后编码的任务按此生成，已有的总结超出时会截断显示"
+            >
+              <input
+                type="number"
+                min={20}
+                max={500}
+                aria-label="修复总结的字数上限"
+                value={draft.fix_summary_limit}
+                onChange={(e) => patch({ fix_summary_limit: Number(e.target.value) })}
+                className="fb-input w-20"
+              />
+              <span className="text-[13px] text-muted">字</span>
             </SettingRow>
           </SettingsSection>
 

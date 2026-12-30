@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::models::StageAgentSpec;
+use crate::models::{StageAgentSpec, WorkItemStatus};
 
 /// Titles shorter than this many visible characters are too vague to act on.
 pub const IMPORT_MIN_TITLE_CHARS: usize = 10;
@@ -156,6 +156,9 @@ pub struct ImportSheetConfig {
     pub fields: Vec<ImportField>,
     #[serde(default)]
     pub filters: Vec<ImportFilter>,
+    /// Column whose value follows the task's progress; the sheet is never changed without it.
+    #[serde(default)]
+    pub status_column: Option<usize>,
 }
 
 fn default_header_row() -> u32 {
@@ -222,6 +225,10 @@ pub fn suggest_sheet_config(data: &SheetData, header_row: u32) -> ImportSheetCon
         title_column: title,
         fields,
         filters: Vec::new(),
+        status_column: headers
+            .iter()
+            .position(|h| matches!(h.to_lowercase().as_str(), "状态" | "status"))
+            .or_else(|| find(&["状态", "status"])),
     }
 }
 
@@ -238,6 +245,140 @@ pub fn row_matches_filters(row: &SheetRow, filters: &[ImportFilter]) -> bool {
                 .iter()
                 .any(|v| filter.values.iter().any(|w| w.trim() == v))
         })
+}
+
+// --- Status column ---
+
+/// The two points in a task's life that are reported back to the sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetStatusPhase {
+    InProgress,
+    ReadyForAcceptance,
+}
+
+impl SheetStatusPhase {
+    /// `None` for states that say nothing new about the row, e.g. paused or waiting. A delivered
+    /// task is not on the default branch yet, so there is nothing to accept.
+    pub fn for_work_item(status: WorkItemStatus) -> Option<Self> {
+        if status.is_running() {
+            Some(Self::InProgress)
+        } else if status == WorkItemStatus::Completed {
+            Some(Self::ReadyForAcceptance)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::ReadyForAcceptance => "ready_for_acceptance",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        [Self::InProgress, Self::ReadyForAcceptance]
+            .into_iter()
+            .find(|p| p.as_str() == raw)
+    }
+
+    /// Value the cell is changed to.
+    pub fn target(self) -> &'static str {
+        match self {
+            Self::InProgress => "开发中",
+            Self::ReadyForAcceptance => "待验收",
+        }
+    }
+
+    /// The only values that may be replaced; anything else was set by a person for a reason.
+    pub fn replaceable(self) -> &'static [&'static str] {
+        match self {
+            Self::InProgress => &["待认领", "验收未通过"],
+            Self::ReadyForAcceptance => &["开发中", "待认领", "验收未通过"],
+        }
+    }
+}
+
+/// What it takes to find a row's status cell again and be sure it is the same row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetStatusRef {
+    pub column: usize,
+    /// Header of the status column at import time.
+    pub header: String,
+    /// Column setup the title and fingerprint were taken with. Leaves out the status column,
+    /// whose content is expected to change.
+    pub config: ImportSheetConfig,
+    pub title: String,
+    pub fingerprint: String,
+}
+
+/// A row's status cell together with how to reach its document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetStatusTarget {
+    pub doc_url: String,
+    pub identity: SheetIdentity,
+    #[serde(flatten)]
+    pub row: SheetStatusRef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SheetStatusOutcome {
+    Updated,
+    /// The cell already had the intended value.
+    Unchanged,
+    /// The row or its value was not what was expected, so nothing was written.
+    Skipped,
+    /// Feishu could not be reached or refused; tried again while the update is pending.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SheetStatusResult {
+    pub phase: SheetStatusPhase,
+    pub outcome: SheetStatusOutcome,
+    pub message: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Finds the imported row in the sheet as it is now. Rows move when others are inserted above, so
+/// the number alone proves nothing: the content must match, or at least a title that is unique.
+pub fn locate_status_row(
+    data: &SheetData,
+    expected: &SheetStatusRef,
+    row_number: u32,
+    fingerprint: impl Fn(&ImportRowContent) -> String,
+) -> Option<u32> {
+    let rows: Vec<(u32, ImportRowContent)> = data
+        .rows
+        .iter()
+        .filter(|r| r.row > expected.config.header_row)
+        .filter_map(|r| Some((r.row, extract_row_content(r, &expected.config)?)))
+        .collect();
+    let same: Vec<u32> = rows
+        .iter()
+        .filter(|(_, content)| fingerprint(content) == expected.fingerprint)
+        .map(|(row, _)| *row)
+        .collect();
+    if same.contains(&row_number) {
+        return Some(row_number);
+    }
+    if !same.is_empty() {
+        return (same.len() == 1).then(|| same[0]);
+    }
+    // Details are often added after the import; the title still identifies the row then.
+    let title = collapse_whitespace(&expected.title);
+    if title.is_empty() {
+        return None;
+    }
+    let mut titled = rows
+        .iter()
+        .filter(|(_, content)| collapse_whitespace(&content.title) == title);
+    match (titled.next(), titled.next()) {
+        (Some((row, _)), None) => Some(*row),
+        _ => None,
+    }
 }
 
 // --- Imported rows ---
@@ -619,6 +760,9 @@ pub struct ImportRow {
     pub row_number: u32,
     pub content: ImportRowContent,
     pub fingerprint: String,
+    /// Set when the sheet's status column is to follow the task created from this row.
+    #[serde(default)]
+    pub status_ref: Option<SheetStatusRef>,
     pub selected: bool,
     #[serde(default)]
     pub images: Vec<ImportImage>,

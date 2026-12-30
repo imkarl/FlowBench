@@ -66,6 +66,7 @@ fn task(repo_id: &str, row_id: &str, status: WorkItemStatus) -> NewImportTask {
         },
         initial_status: status,
         summary: "s".into(),
+        status_target: None,
     }
 }
 
@@ -136,4 +137,99 @@ fn unfinished_sessions_protect_their_images_until_they_expire() {
     assert!(store.list_open_import_sessions().unwrap().is_empty());
     assert_eq!(expire(Utc::now() + Duration::seconds(5)), 1);
     assert!(store.list_import_rows("ses").unwrap().is_empty());
+}
+
+#[test]
+fn setups_saved_before_status_columns_get_the_suggestion() {
+    let store = Store::open_in_memory().unwrap();
+    let mut config: ImportSheetConfig =
+        serde_json::from_value(serde_json::json!({"sheet_id": "s1", "title_column": 0})).unwrap();
+    store.save_import_profile("new", &config).unwrap();
+    let load = |key| store.get_import_profile(key, Some(3)).unwrap().unwrap();
+    assert_eq!(load("new").status_column, None, "a chosen none is kept");
+    config.status_column = Some(1);
+    store.save_import_profile("new", &config).unwrap();
+    assert_eq!(load("new").status_column, Some(1));
+}
+
+#[test]
+fn a_status_update_is_requested_once_per_phase_and_survives_newer_requests() {
+    let store = Store::open_in_memory().unwrap();
+    let repo = repo(&store);
+    store.create_import_session(&session(&repo.id)).unwrap();
+    store
+        .replace_import_rows("ses", &[row("r1", 1), row("r2", 2)])
+        .unwrap();
+    let config = serde_json::from_value(serde_json::json!({"sheet_id": "s1"})).unwrap();
+    let followed = store
+        .create_import_work_item(
+            "ses",
+            NewImportTask {
+                status_target: Some(SheetStatusTarget {
+                    doc_url: "https://t.feishu.cn/wiki/T".into(),
+                    identity: SheetIdentity::User,
+                    row: SheetStatusRef {
+                        column: 5,
+                        header: "状态".into(),
+                        config,
+                        title: "t".into(),
+                        fingerprint: "f".into(),
+                    },
+                }),
+                ..task(&repo.id, "r1", WorkItemStatus::Queued)
+            },
+        )
+        .unwrap();
+    let other = store
+        .create_import_work_item("ses", task(&repo.id, "r2", WorkItemStatus::Queued))
+        .unwrap();
+    let set = |id: &str, status| {
+        store
+            .update_work_item_state(id, status, None, 0, "s")
+            .unwrap()
+    };
+    let due = || store.list_due_sheet_status_jobs(Utc::now()).unwrap();
+    let updated = SheetStatusOutcome::Updated;
+
+    assert!(due().is_empty(), "nothing happens before the task starts");
+    assert!(store.retry_sheet_status(&followed.id).is_err());
+    set(&other.id, WorkItemStatus::Preparing);
+    assert!(due().is_empty(), "no status column was chosen");
+    assert!(store.get_sheet_status(&other.id).unwrap().is_none());
+
+    set(&followed.id, WorkItemStatus::Preparing);
+    let started = due().remove(0);
+    assert_eq!(started.phase, SheetStatusPhase::InProgress);
+    let later = Utc::now() + Duration::minutes(1);
+    store
+        .finish_sheet_status_job(&started, SheetStatusOutcome::Failed, "x", Some(later))
+        .unwrap();
+    assert!(due().is_empty(), "waits for the next attempt");
+    let retry = store.list_due_sheet_status_jobs(later).unwrap().remove(0);
+    assert_eq!(retry.attempts, 1);
+
+    // The task completes while the earlier update is still being written.
+    store
+        .update_work_item_delivery(&followed.id, WorkItemStatus::Completed, None, None, "s")
+        .unwrap();
+    assert!(
+        !store
+            .finish_sheet_status_job(&retry, updated, "x", None)
+            .unwrap()
+    );
+    let done = due().remove(0);
+    assert_eq!(done.phase, SheetStatusPhase::ReadyForAcceptance);
+    assert_eq!(done.attempts, 0);
+    assert!(
+        store
+            .finish_sheet_status_job(&done, updated, "ok", None)
+            .unwrap()
+    );
+    store
+        .update_work_item_delivery(&followed.id, WorkItemStatus::Completed, None, None, "s")
+        .unwrap();
+    assert!(due().is_empty(), "the same phase is not requested again");
+
+    set(&followed.id, WorkItemStatus::Implementing);
+    assert_eq!(due()[0].phase, SheetStatusPhase::InProgress, "rework");
 }

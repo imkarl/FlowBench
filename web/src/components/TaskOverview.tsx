@@ -1,18 +1,32 @@
 import { useState, type ReactNode } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   CircleX,
   ExternalLink,
   FileText,
   FlaskConical,
+  GitCommitHorizontal,
   Lightbulb,
+  ListChecks,
   SearchCode,
   type LucideIcon,
 } from 'lucide-react';
-import { isProblemWorkItem, type StageRun, type WorkItem } from '../types';
+import { api } from '../api';
+import {
+  isProblemWorkItem,
+  type SheetStatus,
+  type StageRun,
+  type WorkItem,
+  type WorkItemDetail,
+} from '../types';
+import { limitSummary } from '../utils/fixSummary';
+import { columnLetter } from '../utils/imports';
 import { latestHandoff } from '../utils/handoff';
 import { Clamp } from './Clamp';
+import { CopyButton } from './CopyButton';
 import { Markdown } from './Markdown';
+import { useToast } from './ToastProvider';
 import { Disclosure } from './ui';
 
 function OverviewCard({
@@ -88,7 +102,187 @@ function Pending({ running, onOpenRuns }: { running: boolean; onOpenRuns: () => 
   );
 }
 
-export function SourceCard({ item }: { item: WorkItem }) {
+function isFixed(item: WorkItem): boolean {
+  return (
+    ['awaiting_approval', 'delivered', 'completed'].includes(item.status) ||
+    item.current_stage === 'integrate'
+  );
+}
+
+/** The outcome in brief: what was fixed and in which commits. Absent until the fix is done. */
+export function FixCard({ detail }: { detail: WorkItemDetail }) {
+  const { work_item: item, stage_runs: runs, integration } = detail;
+  const fixed = isFixed(item);
+  const { data, isError } = useQuery({
+    // Integrating rewrites the commits, and landing changes the branch they are on.
+    queryKey: ['commits', item.id, item.status, item.head_commit_sha, integration?.verified_head_sha],
+    queryFn: () => api.getCommits(item.id),
+    enabled: fixed,
+  });
+  const { data: general } = useQuery({
+    queryKey: ['general-settings'],
+    queryFn: api.getGeneralSettings,
+  });
+
+  const implement = latestHandoff(runs, 'implement');
+  const summary = implement?.fix_summary?.trim() || implement?.summary?.trim();
+  const commits = data?.commits ?? [];
+  if (!fixed || (!summary && commits.length === 0)) return null;
+
+  return (
+    <OverviewCard
+      icon={GitCommitHorizontal}
+      title="修复总结"
+      meta={
+        commits.length > 0 &&
+        (data?.merged_into ? (
+          <span className="text-ok">已合入 {data.merged_into}</span>
+        ) : integration?.verified_head_sha === commits[0].sha ? (
+          `合入时的提交，已不在 ${integration.target_branch} 上`
+        ) : (
+          '任务分支上的提交'
+        ))
+      }
+    >
+      {summary && <Markdown text={limitSummary(summary, general?.fix_summary_limit)} className="text-sm text-fg" />}
+      {commits.length > 0 && (
+        <Clamp maxHeight={320}>
+          <ul aria-label="修复提交" className="fb-inset divide-y divide-line text-[13px]">
+            {commits.map((commit) => (
+              <li key={commit.sha} className="flex items-start gap-2 px-3 py-2">
+                <code title={commit.sha} className="shrink-0 font-mono text-xs leading-6 text-muted">
+                  {commit.sha.slice(0, 8)}
+                </code>
+                <CopyButton label="commit hash" text={commit.sha} />
+                <div className="min-w-0 leading-6 [overflow-wrap:anywhere]">
+                  <div className="text-fg">{commit.subject}</div>
+                  {commit.body && (
+                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-muted">
+                      {commit.body}
+                    </p>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Clamp>
+      )}
+      {isError && <p className="text-[13px] text-faint">无法读取提交记录。</p>}
+      {data && commits.length === 0 && (
+        <p className="text-[13px] text-faint">没有找到这项任务的提交，改动可能尚未提交。</p>
+      )}
+    </OverviewCard>
+  );
+}
+
+/** Agents sometimes number the steps themselves, which would double the numbers of the list. */
+const LEADING_NUMBER = /^\s*\d+[.、)）](?!\d)\s*/;
+
+/** How a person confirms the fix. Absent until the fix is done, or when nothing describes it. */
+export function ManualVerificationCard({ detail }: { detail: WorkItemDetail }) {
+  const { work_item: item, stage_runs: runs } = detail;
+  if (!isFixed(item)) return null;
+
+  const written = (latestHandoff(runs, 'implement')?.manual_verification_steps ?? []).filter(
+    (step) => step.action?.trim(),
+  );
+  // Older runs did not write any; retracing the original problem is the next best thing.
+  const steps =
+    written.length > 0
+      ? written
+      : (latestHandoff(runs, 'analysis')?.reproduction_steps ?? []).map((action) => ({
+          action,
+          expected: undefined,
+        }));
+  if (steps.length === 0) return null;
+
+  return (
+    <OverviewCard
+      icon={ListChecks}
+      title="人工验证步骤"
+      meta={written.length === 0 && '来自问题的复现步骤'}
+    >
+      {written.length === 0 && (
+        <p className="text-[13px] text-muted">
+          这项任务没有专门的验证步骤。可以按原来的复现步骤操作，确认问题不再出现。
+        </p>
+      )}
+      <Clamp maxHeight={480}>
+        <ol className="space-y-3 text-[13px]">
+          {steps.map((step, i) => (
+            <li key={i} className="flex gap-3">
+              <span className="w-4 shrink-0 text-right leading-6 tabular-nums text-faint">
+                {i + 1}
+              </span>
+              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                <Markdown text={(step.action ?? '').replace(LEADING_NUMBER, '')} className="text-fg" />
+                {step.expected?.trim() && (
+                  <div className="mt-0.5 flex gap-1.5 text-muted">
+                    <span className="shrink-0 leading-6 text-faint">预期</span>
+                    <Markdown text={step.expected} className="min-w-0 flex-1" />
+                  </div>
+                )}
+              </div>
+            </li>
+          ))}
+        </ol>
+      </Clamp>
+    </OverviewCard>
+  );
+}
+
+/** Whether the row in the source sheet shows the progress of this task. */
+function SheetStatusLine({ item, status }: { item: WorkItem; status: SheetStatus }) {
+  const queryClient = useQueryClient();
+  const { pushToast } = useToast();
+  const retry = useMutation({
+    mutationFn: () => api.retrySheetStatus(item.id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['work-item', item.id] }),
+    onError: (e: Error) => pushToast('error', '重试失败', e.message),
+  });
+  // A result of the previous phase says nothing about the one being written now.
+  const result = status.result?.phase === status.phase ? status.result : null;
+  const problem = result?.outcome === 'skipped' || result?.outcome === 'failed';
+  const text = !status.phase
+    ? '任务开始处理后更新'
+    : !result
+      ? '正在更新…'
+      : status.pending
+        ? `${result.message}，稍后自动重试`
+        : result.message;
+  return (
+    <div
+      role="group"
+      aria-label="表格状态"
+      className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-line pt-3 text-[13px]"
+    >
+      <span className="text-faint">
+        表格「{status.header || `${columnLetter(status.column)} 列`}」
+      </span>
+      <span className={`min-w-0 [overflow-wrap:anywhere] ${problem ? 'text-warn' : 'text-muted'}`}>
+        {text}
+      </span>
+      {problem && (
+        <button
+          type="button"
+          disabled={retry.isPending}
+          onClick={() => retry.mutate()}
+          className="fb-link"
+        >
+          重试
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function SourceCard({
+  item,
+  sheetStatus,
+}: {
+  item: WorkItem;
+  sheetStatus?: SheetStatus | null;
+}) {
   const isProblem = isProblemWorkItem(item);
   const facts = [item.author && !isProblem && `@${item.author}`, ...item.labels].filter(Boolean);
   return (
@@ -119,6 +313,7 @@ export function SourceCard({ item }: { item: WorkItem }) {
       ) : (
         <p className="text-[13px] text-faint">没有正文</p>
       )}
+      {sheetStatus && <SheetStatusLine item={item} status={sheetStatus} />}
     </OverviewCard>
   );
 }

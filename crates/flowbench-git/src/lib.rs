@@ -208,6 +208,16 @@ pub struct WorktreeDiff {
     pub untracked_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub subject: String,
+    /// Message below the subject line; empty for single-line messages.
+    pub body: String,
+    pub authored_at: String,
+    pub committed_at: String,
+}
+
 async fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .args(args)
@@ -1188,6 +1198,91 @@ pub async fn collect_commit_range_diff(
         total_deletions,
         untracked_files: vec![],
     })
+}
+
+/// Lists the commits made on the line of `head`, newest first, leaving out everything reachable
+/// from `exclude`. Merge commits and the commits they bring in from the other side are skipped, so
+/// merging the default branch into a task branch does not add upstream work to the result.
+pub async fn list_own_commits(
+    repo_path: &Path,
+    head: &str,
+    exclude: &[&str],
+) -> Result<Vec<CommitInfo>> {
+    let mut args = vec!["--first-parent", "--no-merges", head, "--not"];
+    args.extend_from_slice(exclude);
+    log_commits(repo_path, &args).await
+}
+
+async fn log_commits(repo_path: &Path, revisions: &[&str]) -> Result<Vec<CommitInfo>> {
+    let mut args = vec!["log", "--format=%H%x1f%aI%x1f%cI%x1f%s%x1f%b%x1e"];
+    args.extend_from_slice(revisions);
+    args.push("--");
+    let raw = run_git(repo_path, &args).await?;
+    Ok(raw
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let mut fields = record.trim_start().splitn(5, '\u{1f}');
+            Some(CommitInfo {
+                sha: fields.next().filter(|s| !s.is_empty())?.to_string(),
+                authored_at: fields.next()?.to_string(),
+                committed_at: fields.next()?.to_string(),
+                subject: fields.next()?.to_string(),
+                body: fields.next()?.trim().to_string(),
+            })
+        })
+        .collect())
+}
+
+/// Finds what `commits` (newest first) became on `target_ref` after that branch was rebased, or
+/// after they were cherry-picked onto it. Both keep the author date and usually the subject, while
+/// the content may change through conflicts or fixups, so patches are not compared.
+/// Returns `None` unless every commit is found.
+pub async fn find_rewritten_commits(
+    repo_path: &Path,
+    target_ref: &str,
+    commits: &[CommitInfo],
+) -> Result<Option<Vec<CommitInfo>>> {
+    let Some(oldest) = commits.last() else {
+        return Ok(None);
+    };
+    let before_oldest = format!("{}^@", oldest.sha);
+    let candidates =
+        log_commits(repo_path, &["--no-merges", target_ref, "--not", &before_oldest]).await?;
+    Ok(commits
+        .iter()
+        .map(|c| {
+            candidates
+                .iter()
+                .find(|o| o.authored_at == c.authored_at && o.subject == c.subject)
+                .cloned()
+        })
+        .collect())
+}
+
+/// Whether `ancestor` is reachable from `descendant`.
+pub async fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> bool {
+    git_succeeds(
+        repo_path,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .await
+}
+
+/// Returns those of the local and `origin` refs of `default_branch` that exist.
+pub async fn existing_default_branch_refs(
+    local_repo_path: &Path,
+    default_branch: &str,
+) -> Vec<String> {
+    let mut refs = Vec::new();
+    for name in [
+        format!("refs/heads/{default_branch}"),
+        format!("refs/remotes/origin/{default_branch}"),
+    ] {
+        if git_succeeds(local_repo_path, &["rev-parse", "--verify", &name]).await {
+            refs.push(name);
+        }
+    }
+    refs
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2279,7 +2374,8 @@ pub enum ExternalMergeCheck {
     WorktreeHasUncommittedChanges,
 }
 
-async fn is_commit_ancestor_of_default(
+/// Returns `<default_branch>` or `origin/<default_branch>`, whichever already contains `commit_sha`.
+pub async fn is_commit_ancestor_of_default(
     local_repo_path: &Path,
     default_branch: &str,
     commit_sha: &str,

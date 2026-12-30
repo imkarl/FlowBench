@@ -25,6 +25,10 @@ export interface PlanHandoff {
 
 export interface ImplementHandoff {
   summary?: string;
+  /** Short summary of the whole fix; missing from older runs. */
+  fix_summary?: string;
+  /** What a person does to confirm the fix; missing from older runs. */
+  manual_verification_steps?: Array<{ action?: string; expected?: string }>;
   changed_files?: string[];
   notes_for_reviewer?: string;
 }

@@ -624,3 +624,217 @@ printf '%s\n' '{{"event":"result","result":{{"conversation_id":"c3","status":"SU
     let cds = env.ok(Method::GET, "/agents/cooldowns", Value::Null).await;
     assert_eq!(cds["cooldowns"].as_array().unwrap().len(), 2);
 }
+
+/// Whole-sheet response with a status column F. Rows are (number, title, status).
+fn status_sheet(revision: i64, header: &str, rows: &[(u32, &str, &str)]) -> String {
+    let mut numbers = vec![1];
+    let mut cells = vec![json!([
+        {"value": "问题描述"}, {"value": "复现步骤"}, {}, {"value": "期望表现"}, {"value": "指派给"}, {"value": header}
+    ])];
+    for (number, title, status) in rows {
+        numbers.push(*number);
+        cells.push(
+            json!([{"value": title}, {"value": "步骤"}, {}, {"value": "期望"}, {}, {"value": status}]),
+        );
+    }
+    json!({"ok": true, "data": {"has_more": false, "revision": revision, "ranges": [{
+        "col_indices": ["A", "B", "C", "D", "E", "F"], "row_indices": numbers, "cells": cells
+    }]}})
+    .to_string()
+}
+
+const TITLE: &str = "断网后点击重试，列表一直为空";
+
+impl Env {
+    fn show_sheet(&self, header: &str, rows: &[(u32, &str, &str)]) {
+        self.fake.set("cells", &status_sheet(11, header, rows));
+        for (row, _, status) in rows {
+            self.show_cell(11, *row, status);
+        }
+    }
+
+    fn show_cell(&self, revision: i64, row: u32, status: &str) {
+        self.fake.set(
+            &format!("cells-F{row}:F{row}"),
+            &format!(
+                r#"{{"ok":true,"data":{{"revision":{revision},"ranges":[{{"col_indices":["F"],"row_indices":[{row}],"cells":[[{{"value":"{status}"}}]]}}]}}}}"#
+            ),
+        );
+    }
+
+    /// Imports row 3 of a sheet with a status column as a paused task.
+    async fn import_with_status(&self, status_column: Value) -> String {
+        self.fake.set(
+            "workbook",
+            r#"{"ok":true,"data":{"token":"DocTok1","title":"问题记录","revision":11,"sheets":[
+                {"sheet_id":"s1","sheet_name":"验收","resource_type":"sheet","row_count":6,"column_count":6}]}}"#,
+        );
+        self.show_sheet("状态", &[(3, TITLE, "待认领")]);
+        let created = self
+            .ok(
+                Method::POST,
+                "/imports",
+                json!({"url": URL, "repo": self.repo_id}),
+            )
+            .await;
+        let id = created["session"]["id"].as_str().unwrap();
+        let preview = self
+            .ok(
+                Method::GET,
+                &format!("/imports/{id}/sheets/s1"),
+                Value::Null,
+            )
+            .await;
+        let mut config = preview["suggested"].clone();
+        assert_eq!(config["status_column"], 5, "suggested from the header");
+        config["status_column"] = status_column;
+        self.ok(
+            Method::PUT,
+            &format!("/imports/{id}/config"),
+            json!({"configs": [config], "start_mode": "paused"}),
+        )
+        .await;
+        self.ok(Method::POST, &format!("/imports/{id}/scan"), Value::Null)
+            .await;
+        let (status, done) = self.commit(id).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        done["created_ids"][0].as_str().unwrap().to_string()
+    }
+
+    async fn enter(&self, item: &str, status: WorkItemStatus) {
+        self.state
+            .store
+            .update_work_item_state(item, status, None, 0, "s")
+            .unwrap();
+        self.state.imports.sync_sheet_statuses().await;
+    }
+
+    async fn sheet_status(&self, item: &str) -> Value {
+        let path = format!("/work-items/{}", item.replace('#', "%23"));
+        self.ok(Method::GET, &path, Value::Null).await["sheet_status"].clone()
+    }
+
+    fn writes(&self) -> Vec<String> {
+        self.fake
+            .calls()
+            .into_iter()
+            .filter(|c| !c.contains("-get") && !c.contains("-info") && !c.contains("-list"))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn the_sheet_follows_a_task_from_start_to_completion() {
+    let env = setup().await;
+    let item = env.import_with_status(json!(5)).await;
+    env.state.imports.sync_sheet_statuses().await;
+    assert!(env.writes().is_empty(), "importing changes nothing");
+    assert_eq!(env.sheet_status(&item).await["phase"], Value::Null);
+
+    env.enter(&item, WorkItemStatus::Preparing).await;
+    env.enter(&item, WorkItemStatus::Analyzing).await;
+    let writes = env.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(
+        writes[0].contains("--range F3:F3 --find 待认领 --replacement 开发中"),
+        "{writes:?}"
+    );
+    let status = env.sheet_status(&item).await;
+    assert_eq!(status["result"]["outcome"], "updated", "{status}");
+    assert_eq!(status["result"]["message"], "F3：「待认领」→「开发中」");
+    assert_eq!(status["pending"], false);
+
+    env.enter(&item, WorkItemStatus::Completed).await;
+    let writes = env.writes();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert!(
+        writes[1].contains("--range F3:F3 --find 开发中 --replacement 待验收"),
+        "{writes:?}"
+    );
+}
+
+#[tokio::test]
+async fn unexpected_values_and_rows_are_left_alone() {
+    let env = setup().await;
+    let item = env.import_with_status(json!(5)).await;
+    let outcome = async |message: &str, kind: &str| {
+        env.enter(&item, WorkItemStatus::Completed).await;
+        env.enter(&item, WorkItemStatus::Preparing).await;
+        let result = env.sheet_status(&item).await["result"].clone();
+        assert_eq!(result["outcome"], kind, "{result}");
+        let text = result["message"].as_str().unwrap();
+        assert!(text.contains(message), "{text}");
+        assert!(env.writes().is_empty(), "{:?}", env.writes());
+    };
+
+    for value in ["验收通过", "设计如此", "", "待认领/开发中"] {
+        env.show_sheet("状态", &[(3, TITLE, value)]);
+        outcome("没有修改", "skipped").await;
+    }
+    env.show_sheet("优先级", &[(3, TITLE, "待认领")]);
+    outcome("表头已从「状态」变为「优先级」", "skipped").await;
+    env.show_sheet("状态", &[(3, "完全不同的另一个问题", "待认领")]);
+    outcome("找不到唯一对应的行", "skipped").await;
+
+    env.show_sheet("状态", &[(3, TITLE, "待认领")]);
+    env.fake.set(
+        "info",
+        r#"{"ok":true,"data":{"merged_cells":[{"range":"F3:F4"}]}}"#,
+    );
+    outcome("合并单元格", "skipped").await;
+    env.fake
+        .set("info", r#"{"ok":true,"data":{"merged_cells":[]}}"#);
+    // Every read of the cell is newer than the sheet the row was found in.
+    env.show_cell(12, 3, "待认领");
+    outcome("频繁编辑", "failed").await;
+}
+
+#[tokio::test]
+async fn a_moved_row_is_updated_where_it_is_now() {
+    let env = setup().await;
+    let item = env.import_with_status(json!(5)).await;
+    env.show_sheet(
+        "状态",
+        &[(3, "后来插入的一个问题", "待认领"), (4, TITLE, "验收未通过")],
+    );
+    env.enter(&item, WorkItemStatus::Preparing).await;
+    let writes = env.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0].contains("--range F4:F4 --find 验收未通过 --replacement 开发中"));
+}
+
+#[tokio::test]
+async fn a_refused_update_is_explained_and_can_be_retried() {
+    let env = setup().await;
+    let item = env.import_with_status(json!(5)).await;
+    env.fake.deny("replace");
+    env.enter(&item, WorkItemStatus::Preparing).await;
+    let status = env.sheet_status(&item).await;
+    assert_eq!(status["result"]["outcome"], "failed");
+    assert_eq!(status["pending"], true);
+    let message = status["result"]["message"].as_str().unwrap();
+    assert!(message.contains("没有编辑该文档的权限"), "{message}");
+
+    env.fake.set("replace", r#"{"ok":true,"data":{}}"#);
+    let path = format!(
+        "/work-items/{}/sheet-status/retry",
+        item.replace('#', "%23")
+    );
+    env.ok(Method::POST, &path, Value::Null).await;
+    env.state.imports.sync_sheet_statuses().await;
+    assert_eq!(
+        env.sheet_status(&item).await["result"]["outcome"],
+        "updated"
+    );
+}
+
+#[tokio::test]
+async fn without_a_status_column_the_sheet_is_never_touched() {
+    let env = setup().await;
+    let item = env.import_with_status(Value::Null).await;
+    let before = env.fake.calls().len();
+    env.enter(&item, WorkItemStatus::Preparing).await;
+    env.enter(&item, WorkItemStatus::Completed).await;
+    assert_eq!(env.fake.calls().len(), before);
+    assert_eq!(env.sheet_status(&item).await, Value::Null);
+}

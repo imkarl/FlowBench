@@ -179,6 +179,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/work-items/{id}/deliver", post(deliver_work_item))
         .route("/work-items/{id}/cleanup", post(cleanup_work_item))
         .route("/work-items/{id}/diff", get(get_work_item_diff))
+        .route("/work-items/{id}/commits", get(get_work_item_commits))
+        .route(
+            "/work-items/{id}/sheet-status/retry",
+            post(retry_sheet_status),
+        )
         .route(
             "/uploads/images",
             post(upload_image).layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES)),
@@ -497,7 +502,9 @@ async fn preview_agent_command(
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| state.paths.worktrees_dir.join("demo/issue-42"));
-    let schema = req.stage.map(stage_output_json_schema);
+    let schema = req
+        .stage
+        .map(|stage| stage_output_json_schema(stage, general.fix_summary_limit));
     let built = build_agent_command(&CommandBuildInput {
         spec: req.spec,
         worktree_path: wt,
@@ -668,6 +675,7 @@ async fn get_work_item(
     let detail = state.store.get_work_item_detail(&id)?;
     let mut value = serde_json::to_value(&detail).unwrap_or(json!({}));
     value["work_item"] = work_item_with_workspace(&state, &detail.work_item);
+    value["sheet_status"] = json!(state.store.get_sheet_status(&detail.work_item.id)?);
     Ok(Json(value))
 }
 
@@ -921,6 +929,22 @@ async fn get_work_item_diff(
 ) -> ApiResult<Value> {
     let diff = state.orchestrator.get_work_item_diff(&id).await?;
     Ok(Json(serde_json::to_value(diff).unwrap_or(json!({}))))
+}
+
+async fn get_work_item_commits(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let commits = state.orchestrator.get_work_item_commits(&id).await?;
+    Ok(Json(serde_json::to_value(commits).unwrap_or(json!({}))))
+}
+
+async fn retry_sheet_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    state.store.retry_sheet_status(&id)?;
+    Ok(Json(json!(state.store.get_sheet_status(&id)?)))
 }
 
 // --- Image Uploads ---
@@ -1423,15 +1447,19 @@ async fn render_prompt_preview(
     let general = state.store.get_general_settings()?;
     let ctx = req
         .context
-        .unwrap_or_else(|| sample_preview_context(general.default_commit_conventions.as_deref()));
+        .unwrap_or_else(|| sample_preview_context(&general));
     let rendered = render_stage_prompt(&templates, req.stage, None, &ctx)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(Json(json!({ "rendered": rendered })))
 }
 
-fn sample_preview_context(global_commit_conventions: Option<&str>) -> PromptRenderContext {
+fn sample_preview_context(general: &GeneralSettings) -> PromptRenderContext {
     let (commit_conventions, commit_conventions_source) =
-        flowbench_core::resolve_commit_conventions(None, "", global_commit_conventions);
+        flowbench_core::resolve_commit_conventions(
+            None,
+            "",
+            general.default_commit_conventions.as_deref(),
+        );
     PromptRenderContext {
         issue: flowbench_core::IssueContext {
             source_kind: SOURCE_KIND_GITHUB_ISSUE.to_string(),
@@ -1470,6 +1498,7 @@ fn sample_preview_context(global_commit_conventions: Option<&str>) -> PromptRend
             max_fix_loops: 2,
             current_fix_loop: 0,
             auto_resolve_low_risk: false,
+            fix_summary_limit: general.fix_summary_limit,
         },
         integration: flowbench_core::IntegrationContext {
             strategy: "rebase".to_string(),
@@ -1493,15 +1522,19 @@ async fn put_general_settings(
 ) -> ApiResult<GeneralSettings> {
     let has_notifications = raw.get("notifications").is_some();
     let has_default_commit_conventions = raw.get("default_commit_conventions").is_some();
+    let has_fix_summary_limit = raw.get("fix_summary_limit").is_some();
     let mut settings: GeneralSettings = serde_json::from_value(raw)
         .map_err(|e| ApiError::bad_request(format!("无效的全局设置: {e}")))?;
-    if !has_notifications || !has_default_commit_conventions {
+    if !has_notifications || !has_default_commit_conventions || !has_fix_summary_limit {
         let existing = state.store.get_general_settings()?;
         if !has_notifications {
             settings.notifications = existing.notifications;
         }
         if !has_default_commit_conventions {
             settings.default_commit_conventions = existing.default_commit_conventions;
+        }
+        if !has_fix_summary_limit {
+            settings.fix_summary_limit = existing.fix_summary_limit;
         }
     }
     settings.default_commit_conventions = settings
@@ -1510,6 +1543,7 @@ async fn put_general_settings(
         .filter(|s| !s.is_empty());
     settings.validate_proxies().map_err(ApiError::bad_request)?;
     settings.max_concurrency = settings.max_concurrency.clamp(1, 16);
+    settings.fix_summary_limit = settings.fix_summary_limit.clamp(20, 500);
     state.store.set_general_settings(&settings)?;
     state.orchestrator.emit_event(
         "settings_updated",

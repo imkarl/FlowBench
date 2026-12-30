@@ -1,8 +1,11 @@
 use chrono::{DateTime, Utc};
 use flowbench_core::{
-    ImportRecord, ImportRow, ImportSession, ImportSheetConfig, WorkItem, WorkItemStatus,
+    ImportRecord, ImportRow, ImportSession, ImportSheetConfig, SheetStatusOutcome,
+    SheetStatusPhase, SheetStatusResult, SheetStatusTarget, WorkItem, WorkItemStatus,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::{CreateProblemInput, Store, StoreError, StoreResult, insert_problem_work_item};
 
@@ -15,6 +18,33 @@ pub struct NewImportTask {
     pub problem: CreateProblemInput,
     pub initial_status: WorkItemStatus,
     pub summary: String,
+    pub status_target: Option<SheetStatusTarget>,
+}
+
+/// A status cell waiting to be brought in line with its task.
+#[derive(Debug, Clone)]
+pub struct SheetStatusJob {
+    pub record_id: i64,
+    pub work_item_id: String,
+    pub doc_token: String,
+    pub sheet_id: String,
+    pub row_number: u32,
+    pub target: SheetStatusTarget,
+    pub phase: SheetStatusPhase,
+    /// Attempts that failed so far.
+    pub attempts: u32,
+}
+
+/// How a task's row in the source sheet is doing, for display.
+#[derive(Debug, Clone, Serialize)]
+pub struct SheetStatusView {
+    pub column: usize,
+    pub header: String,
+    pub row_number: u32,
+    /// `None` until the task was started.
+    pub phase: Option<SheetStatusPhase>,
+    pub pending: bool,
+    pub result: Option<SheetStatusResult>,
 }
 
 impl Store {
@@ -168,8 +198,9 @@ impl Store {
             )?;
             tx.execute(
                 "INSERT INTO import_records
-                    (repo_id, doc_token, sheet_id, row_number, prefix, fingerprint, work_item_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (repo_id, doc_token, sheet_id, row_number, prefix, fingerprint, work_item_id, created_at,
+                     status_target)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     task.problem.repo_id,
                     task.doc_token,
@@ -179,6 +210,10 @@ impl Store {
                     row.fingerprint,
                     id,
                     Utc::now().to_rfc3339(),
+                    task.status_target
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
                 ],
             )?;
             row.imported = true;
@@ -238,9 +273,12 @@ impl Store {
         )?)
     }
 
+    /// `suggested_status_column` applies to setups saved before a status column could be chosen;
+    /// a deliberate "none" is kept.
     pub fn get_import_profile(
         &self,
         header_signature: &str,
+        suggested_status_column: Option<usize>,
     ) -> StoreResult<Option<ImportSheetConfig>> {
         let raw: Option<String> = self
             .lock()
@@ -250,7 +288,14 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut config: Value = serde_json::from_str(&raw)?;
+        if config.get("status_column").is_none() {
+            config["status_column"] = json!(suggested_status_column);
+        }
+        Ok(Some(serde_json::from_value(config)?))
     }
 
     pub fn save_import_profile(
@@ -271,6 +316,178 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+// --- Status column ---
+
+const JOB_COLUMNS: &str = "id, work_item_id, doc_token, sheet_id, row_number, status_target, \
+                           status_phase, status_attempts";
+
+impl Store {
+    /// Status cells due for an update, oldest task first.
+    pub fn list_due_sheet_status_jobs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Vec<SheetStatusJob>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM import_records
+             WHERE status_pending = 1 AND status_target IS NOT NULL AND work_item_id IS NOT NULL
+               AND (status_next_at IS NULL OR status_next_at <= ?1)
+             ORDER BY id"
+        ))?;
+        let raw = stmt
+            .query_map(params![now.to_rfc3339()], read_job)?
+            .collect::<Result<Vec<_>, _>>()?;
+        raw.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    /// Records what came of a job. With `retry_at` it stays pending. Returns false, leaving the
+    /// newer request untouched, when the task moved on to another phase in the meantime.
+    pub fn finish_sheet_status_job(
+        &self,
+        job: &SheetStatusJob,
+        outcome: SheetStatusOutcome,
+        message: &str,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<bool> {
+        let now = Utc::now();
+        let result = SheetStatusResult {
+            phase: job.phase,
+            outcome,
+            message: message.to_string(),
+            at: now,
+        };
+        let changed = self.lock().execute(
+            "UPDATE import_records
+             SET status_pending = ?3, status_attempts = ?4, status_next_at = ?5, status_result = ?6
+             WHERE id = ?1 AND status_phase = ?2 AND status_pending = 1",
+            params![
+                job.record_id,
+                job.phase.as_str(),
+                retry_at.is_some(),
+                job.attempts + u32::from(outcome == SheetStatusOutcome::Failed),
+                retry_at.map(|t| t.to_rfc3339()),
+                serde_json::to_string(&result)?,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// `None` for tasks without a status column to follow.
+    pub fn get_sheet_status(&self, work_item_id: &str) -> StoreResult<Option<SheetStatusView>> {
+        let row = self
+            .lock()
+            .query_row(
+                "SELECT row_number, status_target, status_phase, status_pending, status_result
+                 FROM import_records
+                 WHERE work_item_id = ?1 AND status_target IS NOT NULL ORDER BY id DESC LIMIT 1",
+                params![work_item_id],
+                |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((row_number, target, phase, pending, result)) = row else {
+            return Ok(None);
+        };
+        let target: SheetStatusTarget = serde_json::from_str(&target)?;
+        Ok(Some(SheetStatusView {
+            column: target.row.column,
+            header: target.row.header,
+            row_number,
+            phase: phase.as_deref().and_then(SheetStatusPhase::from_db_str),
+            pending,
+            result: result.map(|r| serde_json::from_str(&r)).transpose()?,
+        }))
+    }
+
+    /// Tries the last phase again right away, e.g. after the cell or a permission was corrected.
+    pub fn retry_sheet_status(&self, work_item_id: &str) -> StoreResult<()> {
+        let changed = self.lock().execute(
+            "UPDATE import_records
+             SET status_pending = 1, status_attempts = 0, status_next_at = NULL,
+                 status_result = NULL
+             WHERE work_item_id = ?1 AND status_target IS NOT NULL AND status_phase IS NOT NULL",
+            params![work_item_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Conflict(
+                "这项任务没有需要回写的表格状态".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Requests a sheet update when a task enters a new phase. Runs with every status change, so the
+/// request survives a restart and cannot be forgotten by one of the many places that set it.
+pub(crate) fn queue_sheet_status(
+    conn: &Connection,
+    work_item_id: &str,
+    status: WorkItemStatus,
+) -> StoreResult<()> {
+    if let Some(phase) = SheetStatusPhase::for_work_item(status) {
+        conn.execute(
+            "UPDATE import_records
+             SET status_phase = ?2, status_pending = 1, status_attempts = 0, status_next_at = NULL
+             WHERE work_item_id = ?1 AND status_target IS NOT NULL AND status_phase IS NOT ?2",
+            params![work_item_id, phase.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_sheet_status_columns(conn: &Connection) -> StoreResult<()> {
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(import_records)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (name, definition) in [
+        ("status_target", "TEXT"),
+        ("status_phase", "TEXT"),
+        ("status_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ("status_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("status_next_at", "TEXT"),
+        ("status_result", "TEXT"),
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE import_records ADD COLUMN {name} {definition}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// `None` when the stored phase is unknown, e.g. written by a newer version.
+fn read_job(r: &Row<'_>) -> rusqlite::Result<StoreResult<Option<SheetStatusJob>>> {
+    let target: String = r.get(5)?;
+    let phase: String = r.get(6)?;
+    let Some(phase) = SheetStatusPhase::from_db_str(&phase) else {
+        return Ok(Ok(None));
+    };
+    let target = match serde_json::from_str(&target) {
+        Ok(target) => target,
+        Err(err) => return Ok(Err(err.into())),
+    };
+    Ok(Ok(Some(SheetStatusJob {
+        record_id: r.get(0)?,
+        work_item_id: r.get(1)?,
+        doc_token: r.get(2)?,
+        sheet_id: r.get(3)?,
+        row_number: r.get(4)?,
+        target,
+        phase,
+        attempts: r.get(7)?,
+    })))
 }
 
 fn read_session(conn: &Connection, id: &str) -> StoreResult<ImportSession> {

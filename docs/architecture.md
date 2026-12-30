@@ -29,7 +29,7 @@ GitHub Search API (ETag + 速率感知) ──▶ flowbench-github ──▶ flo
 | `flowbench-store` | SQLite WAL 持久化、迁移脚本、WorkItem/StageRun/DecisionBlocker/Checkpoint 状态守卫与批量暂停/恢复/取消事务 |
 | `flowbench-agent` | 四款真实 Agent CLI (`claude`/`codex`/`agy`/`opencode`) + 自定义模板适配器、CodeMux shim 跳过、环境净化、NDJSON 实时流解析、动态模型探测与进程组优雅管控 |
 | `flowbench-github` | 原生 GitHub Search Query 规范化 (`repo:` 补全、`@me` 展开、`is:issue` + 响应侧排除 PR)、ETag 304、速率退避、Webhook HMAC-SHA256 验签与 PR/评论交付 |
-| `flowbench-feishu` | 通过官方 `lark-cli` 只读访问飞书表格：链接白名单校验、单元格 / 浮动图 / 合并单元格归一化、截断续读、图片下载与错误提示。只封装固定的读取命令，不提供通用执行入口 |
+| `flowbench-feishu` | 通过官方 `lark-cli` 访问飞书表格：链接白名单校验、单元格 / 浮动图 / 合并单元格归一化、截断续读、图片下载与错误提示。只封装固定的命令，唯一的写操作是「单元格仍为预期文字时替换」，不提供通用执行入口 |
 | `flowbench-git` | 按仓库串行加锁防 `.git/config` 竞争的并发 Worktree 管理、`.flowbench/` 排除、实时统一 Diff/Stat 采集与显式推送 |
 | `flowbench-orchestrator` | 并发调度器、4 阶段流水线状态机（Analysis → Plan → Implement → Verify）、全阶段卡点自动暂停、Verify Fix-Loop、L3 文件监听与 SSE 事件广播 |
 | `flowbench-service` | macOS LaunchAgent (`dev.flowbench.flowbenchd`, Aqua 会话 + 净化 `PATH`)、Linux `systemd --user`、Windows 自启及本地终端/浏览器唤起 |
@@ -52,4 +52,5 @@ GitHub Search API (ETag + 速率感知) ──▶ flowbench-github ──▶ flo
 - **任务**：`source_kind` 仍为 `problem`，`html_url` 指向来源工作表。创建任务、写入导入记录与标记行在同一事务内完成，失败后重试不会重复创建。提交前会再查一次重复，发现新的重复返回 409 并退回重复确认。
 - **图片**：并发 4 下载到 `uploads/`，未完成的导入所引用的图片不会被孤儿清理删除。导出权限被拒时提示原因，不改走预览接口。
 - **Agent 补全**：在临时的 detached worktree 中以只读权限逐行运行（并发 2、超时 5 分钟、可取消），不占用流水线并发，结束后删除 worktree。Agent 及备选优先级取自流水线配置的 `import_enrich` / `import_enrich_fallbacks`（支持仓库独立配置），未设置时跟随「分诊分析」阶段的优先级链，单次导入可临时更换；共用全局 `agent_cooldowns` 冷却池，全部候选限额时进入 `waiting_quota` 等待到期自动恢复。结果必须经用户审核才能导入，推断内容会写入任务的「补全说明」。
+- **状态回写**：导入时选定的状态列、表头、列设置与内容指纹保存在 `import_records.status_target`。任务状态写入数据库时，同一把锁内把新阶段标记为待回写（`status_phase` / `status_pending`），因此重启不会丢失；后台每 3 秒逐条处理。写入前重新读取工作表，依次核对表头、行内容（行移动时按指纹或唯一标题重新定位）、是否合并单元格、当前值，并以文档 revision 确认期间没有编辑；写入使用整格匹配的替换命令，由飞书再比对一次，最后回读确认。条件不符时跳过，访问失败时按 1 / 5 / 15 / 60 / 240 分钟重试，都不影响流水线。
 - **进度**：通过 SSE 事件 `import_session_updated` 推送。

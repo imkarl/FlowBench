@@ -14,14 +14,14 @@ use flowbench_agent::{
 };
 use flowbench_core::{
     AgentKind, DuplicateAction, DuplicateTask, EnrichOutput, EnrichReview, EnrichStatus,
-    ImportImage, ImportImageStatus, ImportRow, ImportRowFields, ImportSession, ImportSheetConfig,
-    ImportSource, ImportStartMode, ImportStep, IncompleteAction, PermissionMode, SessionStrategy,
-    SheetData, SheetIdentity, StageAgentSpec, StoreUploadError, WorkItemStatus,
-    build_enrich_prompt, build_import_sections, build_import_task, detect_duplicate,
-    enrich_output_json_schema, extract_referenced_upload_names, extract_row_content,
-    header_signature, incomplete_reasons, looks_like_enrich_output, new_id,
-    prepare_worktree_attachments, row_matches_filters, sheet_headers, spec_candidate_key,
-    store_uploaded_image, suggest_sheet_config,
+    ImportImage, ImportImageStatus, ImportRow, ImportRowContent, ImportRowFields, ImportSession,
+    ImportSheetConfig, ImportSource, ImportStartMode, ImportStep, IncompleteAction, PermissionMode,
+    SessionStrategy, SheetData, SheetIdentity, SheetStatusRef, SheetStatusTarget, StageAgentSpec,
+    StoreUploadError, WorkItemStatus, build_enrich_prompt, build_import_sections,
+    build_import_task, detect_duplicate, enrich_output_json_schema,
+    extract_referenced_upload_names, extract_row_content, header_signature, incomplete_reasons,
+    looks_like_enrich_output, new_id, prepare_worktree_attachments, row_matches_filters,
+    sheet_headers, spec_candidate_key, store_uploaded_image, suggest_sheet_config,
 };
 use flowbench_feishu::{LarkCli, LarkError, LarkStatus, parse_sheet_link};
 use flowbench_git::{create_detached_worktree, remove_path_blocking, remove_worktree};
@@ -147,8 +147,8 @@ struct EnrichJob {
 
 #[derive(Clone)]
 pub struct ImportService {
-    orch: Orchestrator,
-    lark: LarkCli,
+    pub(crate) orch: Orchestrator,
+    pub(crate) lark: LarkCli,
     previews: Arc<Mutex<HashMap<(String, String), SheetData>>>,
     downloads: Arc<Mutex<HashMap<String, AbortHandle>>>,
     enrich_jobs: Arc<Mutex<HashMap<String, EnrichJob>>>,
@@ -183,7 +183,7 @@ impl ImportService {
         self
     }
 
-    fn store(&self) -> &Store {
+    pub(crate) fn store(&self) -> &Store {
         &self.orch.store
     }
 
@@ -230,6 +230,7 @@ impl ImportService {
                 title_column: None,
                 fields: Vec::new(),
                 filters: Vec::new(),
+                status_column: None,
             })
             .into_iter()
             .collect();
@@ -371,16 +372,17 @@ impl ImportService {
         };
         let header_row = header_row.unwrap_or(1);
         let headers = sheet_headers(&data, header_row);
+        let suggestion = suggest_sheet_config(&data, header_row);
         let suggested = match self
             .store()
-            .get_import_profile(&header_signature(&headers))?
+            .get_import_profile(&header_signature(&headers), suggestion.status_column)?
         {
             Some(saved) => ImportSheetConfig {
                 sheet_id: sheet_id.to_string(),
                 header_row,
                 ..saved
             },
-            None => suggest_sheet_config(&data, header_row),
+            None => suggestion,
         };
         Ok(SheetPreview { data, suggested })
     }
@@ -524,6 +526,7 @@ impl ImportService {
                         incomplete: row.incomplete,
                         content: row.content,
                         images: row.images,
+                        status_ref: row.status_ref,
                         sheet_name: row.sheet_name,
                         ..kept.clone()
                     };
@@ -991,11 +994,10 @@ impl ImportService {
                 .list_active_agent_cooldowns(now)
                 .unwrap_or_default();
 
-            let Some((_cand_idx, chosen)) = self.orch.select_next_candidate(
-                &candidates,
-                &tried_keys,
-                &active_cooldowns,
-            ) else {
+            let Some((_cand_idx, chosen)) =
+                self.orch
+                    .select_next_candidate(&candidates, &tried_keys, &active_cooldowns)
+            else {
                 let wait_until = self
                     .orch
                     .earliest_candidate_reset(&candidates, &active_cooldowns);
@@ -1269,6 +1271,11 @@ impl ImportService {
                     },
                     initial_status: status,
                     summary: summary.to_string(),
+                    status_target: row.status_ref.clone().map(|status_ref| SheetStatusTarget {
+                        doc_url: session.doc_url.clone(),
+                        identity: session.identity,
+                        row: status_ref,
+                    }),
                 },
             );
             match created {
@@ -1364,7 +1371,22 @@ impl Drop for EnrichGuard {
     }
 }
 
+pub(crate) fn content_fingerprint(content: &ImportRowContent) -> String {
+    hex::encode(Sha256::digest(content.fingerprint_source()))
+}
+
 fn build_rows(data: &SheetData, config: &ImportSheetConfig) -> Vec<ImportRow> {
+    // The status column changes while the task is worked on, so it cannot identify the row.
+    let status = config.status_column.map(|column| {
+        let mut stable = config.clone();
+        stable.filters.clear();
+        stable.fields.retain(|f| f.column != column);
+        let header = sheet_headers(data, config.header_row)
+            .get(column)
+            .cloned()
+            .unwrap_or_default();
+        (column, header, stable)
+    });
     data.rows
         .iter()
         .filter(|r| r.row > config.header_row && row_matches_filters(r, &config.filters))
@@ -1387,7 +1409,17 @@ fn build_rows(data: &SheetData, config: &ImportSheetConfig) -> Vec<ImportRow> {
                 sheet_id: data.sheet_id.clone(),
                 sheet_name: data.sheet_name.clone(),
                 row_number: r.row,
-                fingerprint: hex::encode(Sha256::digest(content.fingerprint_source())),
+                fingerprint: content_fingerprint(&content),
+                status_ref: status.as_ref().and_then(|(column, header, stable)| {
+                    let content = extract_row_content(r, stable)?;
+                    Some(SheetStatusRef {
+                        column: *column,
+                        header: header.clone(),
+                        config: stable.clone(),
+                        fingerprint: content_fingerprint(&content),
+                        title: content.title,
+                    })
+                }),
                 incomplete: incomplete_reasons(&content),
                 content,
                 selected: true,

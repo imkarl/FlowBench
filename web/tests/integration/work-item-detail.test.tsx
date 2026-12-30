@@ -196,6 +196,29 @@ describe('WorkItemDetailPage', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.endsWith('/settings/general')) {
+        return new Response(JSON.stringify({ fix_summary_limit: 12 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/work-items/repo1%2315/commits')) {
+        return new Response(
+          JSON.stringify({
+            merged_into: 'main',
+            commits: [
+              {
+                sha: '2222222222222222222222222222222222222222',
+                subject: 'fix(cache): drop stale entries (#15)',
+                body: 'Refs #15',
+                authored_at: '2026-12-28T00:00:00Z',
+                committed_at: '2026-12-28T00:00:00Z',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.includes('/api/v1/work-items/repo1%2315/diff')) {
         return new Response(
           JSON.stringify({
@@ -263,7 +286,36 @@ describe('WorkItemDetailPage', () => {
               created_at: '2026-12-28T00:00:00Z',
               updated_at: '2026-12-28T00:00:00Z',
             },
-            stage_runs: [],
+            stage_runs: [
+              {
+                id: 'run-15',
+                work_item_id: 'repo1#15',
+                stage: 'implement',
+                attempt: 1,
+                agent_kind: 'claude',
+                thinking_level: 'default',
+                permission_mode: 'workspace_write',
+                status: 'succeeded',
+                stage_progress: 100,
+                current_step: '',
+                cli_command_redacted: '',
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_usd: 0,
+                handoff_json: {
+                  status: 'completed',
+                  summary: '实现细节',
+                  fix_summary: '缓存过期后未清理，现已在读取时剔除。',
+                  manual_verification_steps: [
+                    { action: '1. 打开列表并等待缓存过期', expected: '列表重新加载' },
+                  ],
+                },
+                artifact_dir: '',
+                rate_limited: false,
+                started_at: '2026-12-28T00:00:00Z',
+                finished_at: '2026-12-28T00:01:00Z',
+              },
+            ],
             blockers: [],
             checkpoints: [],
             integration: {
@@ -313,7 +365,19 @@ describe('WorkItemDetailPage', () => {
       </QueryClientProvider>,
     );
 
-    await user.click(await screen.findByRole('tab', { name: /代码变更/ }));
+    const fix = within(await screen.findByRole('region', { name: '修复总结' }));
+    // Cut at the length set in the console
+    expect(await fix.findByText('缓存过期后未清理，现已在…')).toBeInTheDocument();
+    expect(await fix.findByText('fix(cache): drop stale entries (#15)')).toBeInTheDocument();
+    expect(fix.getByText('22222222')).toBeInTheDocument();
+    expect(fix.getByText('Refs #15')).toBeInTheDocument();
+    expect(fix.getByText('已合入 main')).toBeInTheDocument();
+    const steps = within(screen.getByRole('region', { name: '人工验证步骤' }));
+    expect(steps.getByText('打开列表并等待缓存过期')).toBeInTheDocument();
+    expect(steps.getByText('列表重新加载')).toBeInTheDocument();
+    expect(steps.queryByText('来自问题的复现步骤')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /代码变更/ }));
 
     const workspace = within(screen.getByRole('region', { name: '工作区' }));
     // The heading plus one per resource

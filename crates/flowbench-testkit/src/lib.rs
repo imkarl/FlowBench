@@ -263,7 +263,7 @@ esac
     }
 }
 
-/// A stand-in for `lark-cli` that answers read commands from files.
+/// A stand-in for `lark-cli` that answers from files.
 pub mod lark {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -316,6 +316,7 @@ pub mod lark {
             fake.set("info", r#"{"ok":true,"data":{"merged_cells":[]}}"#);
             fake.set("floats", r#"{"ok":true,"data":{"sheets":[]}}"#);
             fake.set("download", r#"{"ok":true,"data":{}}"#);
+            fake.set("replace", r#"{"ok":true,"data":{}}"#);
             let d = dir.display();
             write_executable_script(
                 &fake.binary,
@@ -331,6 +332,17 @@ case "$1 $2" in
     range=""; prev=""
     for a in "$@"; do [ "$prev" = "--range" ] && range="$a"; prev="$a"; done
     if [ -f "{d}/cells-$range" ]; then reply "{d}/cells-$range"; else reply "{d}/cells"; fi ;;
+  "sheets +cells-replace")
+    range=""; find=""; to=""; prev=""
+    for a in "$@"; do
+      case "$prev" in --range) range="$a" ;; --find) find="$a" ;; --replacement) to="$a" ;; esac
+      prev="$a"
+    done
+    grep -q '"ok": *false' "{d}/replace" || {{
+      sed "s/\"value\":\"$find\"/\"value\":\"$to\"/" "{d}/cells-$range" > "{d}/next"
+      mv "{d}/next" "{d}/cells-$range"
+    }}
+    reply "{d}/replace" ;;
   "sheets +sheet-info") reply "{d}/info" ;;
   "sheets +float-image-list") reply "{d}/floats" ;;
   "docs +media-download")
@@ -345,7 +357,7 @@ esac
         }
 
         /// Replaces a response: `status`, `workbook`, `cells`, `cells-<range>`, `info`, `floats`,
-        /// or `download`.
+        /// `download`, or `replace`. Replacing works on `cells-<range>` of the single cell.
         pub fn set(&self, name: &str, json: &str) {
             fs::write(self.dir.join(name), json).unwrap();
         }

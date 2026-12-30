@@ -31,6 +31,7 @@ import type {
   ServiceStatus,
   SheetData,
   SheetIdentity,
+  SheetStatus,
   StageAgentSpec,
   StageKind,
   UpdateImportRowsPayload,
@@ -39,6 +40,7 @@ import type {
   WaitExternalPayload,
   WorkItem,
   WorkItemCleanupResult,
+  WorkItemCommits,
   WorkItemDetail,
   WorktreeDiff,
 } from './types';
@@ -344,6 +346,13 @@ export const api = {
     }),
   getDiff: (id: string) =>
     request<WorktreeDiff>(`/work-items/${encodeURIComponent(id)}/diff`),
+  getCommits: (id: string) =>
+    request<WorkItemCommits>(`/work-items/${encodeURIComponent(id)}/commits`),
+
+  retrySheetStatus: (id: string) =>
+    request<SheetStatus>(`/work-items/${encodeURIComponent(id)}/sheet-status/retry`, {
+      method: 'POST',
+    }),
 
   getRunLogs: (runId: string) =>
     request<RunLogsResponse>(`/runs/${encodeURIComponent(runId)}/logs`),

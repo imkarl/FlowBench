@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseDiff } from '../../src/utils/diff';
+import { limitSummary } from '../../src/utils/fixSummary';
 import { parseIssueRef, parseRepoSlug } from '../../src/utils/issueRef';
 import {
   extractMarkdownImages,
@@ -30,6 +31,24 @@ describe('pagination', () => {
     );
     expect(parsePage('9', 4)).toBe(4);
     expect([null, '7', '10', '200'].map(parsePageSize)).toEqual([20, 20, 10, 200]);
+  });
+});
+
+describe('limitSummary', () => {
+  it('keeps text within the limit unchanged', () => {
+    const text = '修'.repeat(100);
+    expect(limitSummary(` ${text}\n`)).toBe(text);
+    expect(limitSummary(`${text}复`)).toBe(`${text}…`);
+  });
+
+  it.each([
+    ['修复 token refresh 竞态', 6],
+    ['修改src/auth/token.rs的逻辑', 6],
+    ['见 `docs/说明.md` 与 web/src/api.ts', 4],
+    ['fix - retry', 2],
+  ])('counts words and paths in "%s" as one each', (text, count) => {
+    expect(limitSummary(text, count)).toBe(text);
+    expect(limitSummary(text, count - 1)).toMatch(/…$/);
   });
 });
 

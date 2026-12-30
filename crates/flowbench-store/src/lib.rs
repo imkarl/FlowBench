@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +22,7 @@ use thiserror::Error;
 
 mod imports;
 
-pub use imports::NewImportTask;
+pub use imports::{NewImportTask, SheetStatusJob, SheetStatusView};
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 
@@ -168,6 +169,7 @@ impl Store {
         ensure_work_item_archived_column(&conn)?;
         ensure_work_item_quota_columns(&conn)?;
         ensure_stage_run_rate_limit_column(&conn)?;
+        imports::ensure_sheet_status_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -915,6 +917,21 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Commits at which work items of a repository landed on its default branch.
+    pub fn list_verified_head_shas(&self, repo_id: &str) -> StoreResult<HashSet<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT i.verified_head_sha
+             FROM work_item_integrations i
+             JOIN work_items w ON w.id = i.work_item_id
+             WHERE w.repo_id = ?1 AND i.verified_head_sha IS NOT NULL",
+        )?;
+        let shas = stmt
+            .query_map(params![repo_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(shas)
+    }
+
     pub fn mark_work_item_integration_cleaned(
         &self,
         work_item_id: &str,
@@ -998,6 +1015,7 @@ impl Store {
                 ],
             )?;
         }
+        imports::queue_sheet_status(&conn, id, status)?;
         drop(conn);
         self.get_work_item(id)
     }
@@ -1123,6 +1141,7 @@ impl Store {
              WHERE id = ?1",
             params![id, status.as_str(), pr_url, pr_number, summary, now],
         )?;
+        imports::queue_sheet_status(&conn, id, status)?;
         drop(conn);
         self.get_work_item(id)
     }

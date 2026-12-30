@@ -136,7 +136,8 @@ pub(crate) fn column_index(letters: &str) -> Option<usize> {
     Some(index - 1)
 }
 
-pub(crate) fn column_letters(mut index: usize) -> String {
+/// 0 → `A`, 26 → `AA`.
+pub fn column_letters(mut index: usize) -> String {
     let mut out = String::new();
     loop {
         out.insert(0, (b'A' + (index % 26) as u8) as char);

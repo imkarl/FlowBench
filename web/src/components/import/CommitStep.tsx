@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom';
 import { CheckCircle2 } from 'lucide-react';
 import type { ImportStartMode, ImportStep } from '../../types';
-import { stepForBlockedRow, STEPS } from '../../utils/imports';
+import { columnLetter, stepForBlockedRow, STEPS } from '../../utils/imports';
 import { workItemPath } from '../../utils/workItem';
 import { ImageStatus } from './RowsStep';
 import { RowTitle, type StepProps } from './shared';
@@ -25,6 +25,13 @@ export function CommitStep({
   const waiting = rows.filter((r) => !r.imported && !r.skipped);
   const blocked = waiting.filter((r) => r.blocking_reason);
   const reasons = [...new Set(blocked.map((r) => r.blocking_reason!))];
+  const statusColumns = session.configs.flatMap((c) =>
+    typeof c.status_column === 'number'
+      ? [
+          `「${session.sheets.find((s) => s.sheet_id === c.sheet_id)?.sheet_name ?? c.sheet_id}」的 ${columnLetter(c.status_column)} 列`,
+        ]
+      : [],
+  );
   return (
     <div className="space-y-4">
       {imported.length > 0 && (
@@ -87,6 +94,14 @@ export function CommitStep({
               </label>
             ))}
           </fieldset>
+          {statusColumns.length > 0 && (
+            <p className="text-[13px] text-muted [overflow-wrap:anywhere]">
+              任务开始处理和合入默认分支后，会更新表格中的状态：{statusColumns.join('、')}。
+              <button type="button" onClick={() => goTo('columns')} className="fb-link ml-1">
+                修改
+              </button>
+            </p>
+          )}
           <section className="fb-card">
             <h2 className="border-b border-line px-4 py-3 text-sm font-semibold">
               将创建 {waiting.length} 个任务

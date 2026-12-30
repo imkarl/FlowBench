@@ -412,6 +412,23 @@ export interface WorkItemDetail {
   blockers: DecisionBlocker[];
   checkpoints: ProgressCheckpoint[];
   integration?: WorkItemIntegration | null;
+  sheet_status?: SheetStatus | null;
+}
+
+/** The status cell of the spreadsheet row a task was imported from. */
+export interface SheetStatus {
+  column: number;
+  header: string;
+  row_number: number;
+  phase: 'in_progress' | 'ready_for_acceptance' | null;
+  /** Not written yet, or waiting for another attempt. */
+  pending: boolean;
+  result: {
+    phase: 'in_progress' | 'ready_for_acceptance';
+    outcome: 'updated' | 'unchanged' | 'skipped' | 'failed';
+    message: string;
+    at: string;
+  } | null;
 }
 
 export interface BatchActionResult {
@@ -550,6 +567,22 @@ export interface DiffFileStat {
   status: string;
 }
 
+export interface CommitInfo {
+  sha: string;
+  subject: string;
+  /** Message below the subject line. */
+  body: string;
+  authored_at: string;
+  committed_at: string;
+}
+
+export interface WorkItemCommits {
+  /** The default branch, local or on origin, once it contains the commits. */
+  merged_into?: string | null;
+  /** Newest first. */
+  commits: CommitInfo[];
+}
+
 export interface WorktreeDiff {
   branch_name: string;
   base_commit_sha: string;
@@ -608,6 +641,8 @@ export interface GeneralSettings {
   agent_proxy_overrides: Record<string, ProxyConfig>;
   notifications?: NotificationSettings;
   default_commit_conventions?: string | null;
+  /** Longest fix summary; an English word or a path counts as one character. */
+  fix_summary_limit?: number;
 }
 
 export interface ServiceStatus {
@@ -742,6 +777,8 @@ export interface ImportSheetConfig {
   fields: ImportField[];
   /** Selected values per column; an empty string stands for empty cells. */
   filters: Array<{ column: number; values: string[] }>;
+  /** Column updated while the task is worked on; the sheet is left alone without one. */
+  status_column?: number | null;
 }
 
 export type ImportStep = 'columns' | 'rows' | 'duplicates' | 'incomplete' | 'review' | 'commit';

@@ -2131,11 +2131,25 @@ pub struct CommandExecutionRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManualVerificationStep {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub expected: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImplementHandoff {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub summary: String,
+    /// Short summary of the whole fix for people; missing from runs before it was introduced.
+    #[serde(default)]
+    pub fix_summary: Option<String>,
+    /// What a person does to confirm the fix; missing from runs before it was introduced.
+    #[serde(default)]
+    pub manual_verification_steps: Vec<ManualVerificationStep>,
     #[serde(default)]
     pub changed_files: Vec<String>,
     #[serde(default)]
@@ -2266,6 +2280,10 @@ pub struct GeneralSettings {
     /// define its own commit conventions.
     #[serde(default)]
     pub default_commit_conventions: Option<String>,
+    /// Longest fix summary Agents may write and the console shows. An English word or a path
+    /// counts as one character.
+    #[serde(default = "default_fix_summary_limit")]
+    pub fix_summary_limit: u32,
 }
 
 impl Default for GeneralSettings {
@@ -2280,6 +2298,7 @@ impl Default for GeneralSettings {
             agent_proxy_overrides: HashMap::new(),
             notifications: NotificationSettings::default(),
             default_commit_conventions: None,
+            fix_summary_limit: default_fix_summary_limit(),
         }
     }
 }
@@ -2307,6 +2326,10 @@ impl GeneralSettings {
 
 fn default_max_concurrency() -> usize {
     3
+}
+
+pub(crate) fn default_fix_summary_limit() -> u32 {
+    100
 }
 
 fn default_worktree_retention_days() -> u32 {

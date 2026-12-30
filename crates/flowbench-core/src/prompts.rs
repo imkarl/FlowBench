@@ -211,6 +211,10 @@ pub const DEFAULT_IMPLEMENT_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 {
   "status": "completed | blocked",
   "summary": "本次实现摘要",
+  "fix_summary": "整个任务的修复总结：原因是什么、改了什么、效果如何。纯文本，{{policy.fix_summary_limit}} 字以内（一个英文单词或一个路径算 1 个字）；回炉修复时仍概括整个任务，而非只写本轮改动；status 为 blocked 时填空字符串",
+  "manual_verification_steps": [
+    {"action": "人工操作：从哪里进入、做什么、用什么数据", "expected": "修复后应看到的结果"}
+  ],
   "changed_files": ["src/example.rs", "tests/example_test.rs"],
   "tests_added_or_updated": ["test_name_1"],
   "commands_executed": [
@@ -499,6 +503,8 @@ pub struct PolicyContext {
     pub current_fix_loop: u32,
     #[serde(default)]
     pub auto_resolve_low_risk: bool,
+    #[serde(default = "crate::models::default_fix_summary_limit")]
+    pub fix_summary_limit: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -624,7 +630,8 @@ pub fn format_user_decisions_markdown(blockers: &[DecisionBlocker]) -> String {
 }
 
 /// Returns the JSON Schema (Draft 7 compatible) used with `--json-schema` / `--output-schema`.
-pub fn stage_output_json_schema(stage: StageKind) -> serde_json::Value {
+/// `fix_summary_limit` is the length asked for in the description of `fix_summary`.
+pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> serde_json::Value {
     let blocker_schema = json!({
         "type": "array",
         "items": {
@@ -715,10 +722,27 @@ pub fn stage_output_json_schema(stage: StageKind) -> serde_json::Value {
         }),
         StageKind::Implement => json!({
             "type": "object",
-            "required": ["status", "summary", "changed_files", "blockers"],
+            "required": ["status", "summary", "fix_summary", "manual_verification_steps", "changed_files", "blockers"],
             "properties": {
                 "status": { "type": "string", "enum": ["completed", "blocked"] },
                 "summary": { "type": "string" },
+                // Described here as well, so that customized prompt templates still produce it.
+                "fix_summary": {
+                    "type": "string",
+                    "description": format!("整个任务（不只是本轮改动）的修复总结：原因、改动与效果。纯文本，{fix_summary_limit} 字以内，一个英文单词或一个路径算 1 个字；status 为 blocked 时填空字符串")
+                },
+                "manual_verification_steps": {
+                    "type": "array",
+                    "description": "修复完成后供人工验证整个任务（不只是本轮改动）的步骤，按操作顺序排列，通常 2~6 步。面向不读代码的人：先写必要的前置条件，再复现原问题并确认已解决，最后检查容易受影响的相邻功能；不要罗列单测、构建或 Lint 命令。没有界面的改动写可直接执行的命令或请求。status 为 blocked 时填空数组",
+                    "items": {
+                        "type": "object",
+                        "required": ["action", "expected"],
+                        "properties": {
+                            "action": { "type": "string", "description": "具体操作：从哪里进入、做什么、用什么数据" },
+                            "expected": { "type": "string", "description": "修复后应看到的结果" }
+                        }
+                    }
+                },
                 "changed_files": { "type": "array", "items": { "type": "string" } },
                 "tests_added_or_updated": { "type": "array", "items": { "type": "string" } },
                 "commands_executed": {
@@ -966,8 +990,12 @@ pub fn describe_stage_handoff_mismatch(stage: StageKind, val: &serde_json::Value
 
 /// Renders a short, low-overhead follow-up prompt used to automatically recover a stage run
 /// that exited cleanly (`exit_code == 0`) without producing a valid stage-matching JSON handoff.
-pub fn render_auto_finalize_prompt(stage: StageKind, mismatch_note: Option<&str>) -> String {
-    let schema_pretty = serde_json::to_string_pretty(&stage_output_json_schema(stage))
+pub fn render_auto_finalize_prompt(
+    stage: StageKind,
+    mismatch_note: Option<&str>,
+    fix_summary_limit: u32,
+) -> String {
+    let schema_pretty = serde_json::to_string_pretty(&stage_output_json_schema(stage, fix_summary_limit))
         .unwrap_or_else(|_| "{}".to_string());
     let detail_line = mismatch_note
         .map(str::trim)
@@ -1006,8 +1034,9 @@ pub fn render_auto_continue_prompt(
     last_step: Option<&str>,
     uncommitted_files: &[String],
     needs_git_commit: bool,
+    fix_summary_limit: u32,
 ) -> String {
-    let schema_pretty = serde_json::to_string_pretty(&stage_output_json_schema(stage))
+    let schema_pretty = serde_json::to_string_pretty(&stage_output_json_schema(stage, fix_summary_limit))
         .unwrap_or_else(|_| "{}".to_string());
 
     let mut observed: Vec<String> = Vec::new();

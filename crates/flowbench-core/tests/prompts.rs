@@ -87,6 +87,7 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
             max_fix_loops: 2,
             current_fix_loop: 0,
             auto_resolve_low_risk: false,
+            fix_summary_limit: 100,
         },
         integration: IntegrationContext {
             strategy: "rebase".to_string(),
@@ -282,7 +283,7 @@ fn all_stage_output_json_schemas_define_items_and_properties() {
     }
 
     for stage in StageKind::ALL_WITH_INTEGRATE {
-        let schema = stage_output_json_schema(stage);
+        let schema = stage_output_json_schema(stage, 100);
         assert_valid_schema(&schema, stage.as_str());
     }
 }
@@ -381,9 +382,11 @@ fn validates_stage_handoffs_and_rejects_cross_stage_leaks() {
     assert!(DEFAULT_GLOBAL_GUARDRAILS.contains("最终 `100%` 进度必须与符合本阶段 JSON Schema"));
 
     // Auto-finalize prompt embeds stage schema and mismatch note
-    let fin_prompt = render_auto_finalize_prompt(StageKind::Implement, Some(&mismatch));
+    let fin_prompt = render_auto_finalize_prompt(StageKind::Implement, Some(&mismatch), 60);
     assert!(fin_prompt.contains("Auto-Finalize"), "{fin_prompt}");
     assert!(fin_prompt.contains("changed_files"), "{fin_prompt}");
+    assert!(fin_prompt.contains("60 字以内"), "{fin_prompt}");
+    assert!(fin_prompt.contains("manual_verification_steps"), "{fin_prompt}");
     assert!(fin_prompt.contains("不要重复修改代码"), "{fin_prompt}");
     assert!(fin_prompt.contains("Implementation Plan"), "{fin_prompt}");
 }
@@ -427,6 +430,7 @@ fn implement_and_verify_prompts_render_commit_conventions_and_issue_reference_po
             max_fix_loops: 2,
             current_fix_loop: 0,
             auto_resolve_low_risk: false,
+            fix_summary_limit: 100,
         },
         integration: IntegrationContext::default(),
     };
@@ -576,6 +580,7 @@ fn dismissed_blockers_are_excluded_and_auto_continue_prompt_guides_remaining_wor
             "locales/en.json".to_string(),
         ],
         true,
+        100,
     );
     assert!(cont.contains("FlowBench Auto-Continue"), "{cont}");
     assert!(cont.contains("85%"), "{cont}");

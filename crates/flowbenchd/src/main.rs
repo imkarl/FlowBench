@@ -99,6 +99,7 @@ fn main() -> Result<()> {
         let (state, rebind_rx) =
             AppState::new(orchestrator, store, paths.clone(), server_cfg.clone());
         state.imports.recover().await;
+        state.imports.start_status_sync();
 
         // Bind the initial HTTP socket BEFORE entering the tray run loop so port conflicts fail fast.
         let addr = server_cfg.socket_addr()?;

@@ -176,6 +176,28 @@ describe('ImportPage', () => {
     ]);
   });
 
+  it('lets the user pick the status column and says what will be changed', async () => {
+    const user = userEvent.setup();
+    const server = setup(makeDetail('columns', []));
+    const select = await screen.findByRole('combobox', { name: '状态列' });
+    expect(select).toHaveValue('');
+    expect(screen.queryByText(/任务开始处理时/)).not.toBeInTheDocument();
+
+    await user.selectOptions(select, 'B · 指派给');
+    expect(screen.getByText(/任务开始处理时/)).toHaveTextContent('「指派给」列');
+    await user.click(screen.getByRole('button', { name: '下一步：确认问题' }));
+    await waitFor(() => expect(server.calls.some((c) => c.url.endsWith('/scan'))).toBe(true));
+    const saved = server.calls.filter((c) => c.method === 'PUT').at(-1)!;
+    expect(saved.body.configs).toEqual([{ ...SHEET.suggested, status_column: 1 }]);
+  });
+
+  it('names the status column again before importing', async () => {
+    const detail = makeDetail('commit', [makeRow(2)]);
+    detail.session.configs[0].status_column = 1;
+    setup(detail);
+    expect(await screen.findByText(/会更新表格中的状态/)).toHaveTextContent('「验收」的 B 列');
+  });
+
   it('applies a bulk decision to all duplicates before moving on', async () => {
     const user = userEvent.setup();
     const duplicate: ImportRow['duplicate'] = {

@@ -488,7 +488,8 @@ async fn put_and_patch_repo_updates_fields_clears_nulls_and_validates_paths() {
             .body(Body::from(
                 json!({
                     "max_concurrency": 4,
-                    "default_commit_conventions": "  全局规范：feat(scope): 简明描述 (#issue)  "
+                    "default_commit_conventions": "  全局规范：feat(scope): 简明描述 (#issue)  ",
+                    "fix_summary_limit": 5000
                 })
                 .to_string(),
             ))
@@ -504,6 +505,7 @@ async fn put_and_patch_repo_updates_fields_clears_nulls_and_validates_paths() {
         gen_json["default_commit_conventions"],
         "全局规范：feat(scope): 简明描述 (#issue)"
     );
+    assert_eq!(gen_json["fix_summary_limit"], 500, "clamped to the maximum");
 
     // Omitting default_commit_conventions in subsequent PUT preserves it
     let put_general_partial = send_req(
@@ -526,6 +528,7 @@ async fn put_and_patch_repo_updates_fields_clears_nulls_and_validates_paths() {
         gen_partial_json["default_commit_conventions"],
         "全局规范：feat(scope): 简明描述 (#issue)"
     );
+    assert_eq!(gen_partial_json["fix_summary_limit"], 500);
 
     // Prompt preview automatically embeds saved global default_commit_conventions
     let preview_resp = send_req(
@@ -549,6 +552,13 @@ async fn put_and_patch_repo_updates_fields_clears_nulls_and_validates_paths() {
             .as_str()
             .unwrap_or("")
             .contains("全局规范：feat(scope): 简明描述 (#issue)")
+    );
+
+    assert!(
+        preview_json["rendered"]
+            .as_str()
+            .unwrap_or("")
+            .contains("500 字以内")
     );
 
     // PATCH with explicit {"pipeline_override": null} clears pipeline_override
