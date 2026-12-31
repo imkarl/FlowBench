@@ -5,9 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{FixedOffset, TimeZone, Utc};
 use flowbench_core::{
-    AgentKind, BlockerCategory, BlockerDecisionInput, BlockerSeverity, BlockerSpec,
+    AgentKind, BlockerCategory, BlockerDecisionInput, BlockerOption, BlockerSeverity, BlockerSpec,
     CreateProblemRequest, CreateRepositoryRequest, DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD,
-    DeliveryPolicy, FlowBenchPaths, InitialSyncMode, Notification, NotificationKind,
+    DeliveryPolicy, EffortRiskLevel, ExternalAssist, FlowBenchPaths, InitialSyncMode, Notification, NotificationKind,
     PermissionMode, PipelineConfig, PipelineStageConfig, ResumeTarget, SessionStrategy,
     StageAgentSpec, StageKind, StageRunStatus, SubmitDecisionsRequest, ThinkingLevel,
     WaitExternalRequest, WorkItem, WorkItemStatus, build_stored_image_name, new_id,
@@ -3820,4 +3820,172 @@ esac
     assert!(app_txt.contains("primary impl"), "{app_txt}");
     assert!(app_txt.contains("fix loop patch"), "{app_txt}");
     assert!(app_txt.contains("integrate tweak"), "{app_txt}");
+}
+
+#[tokio::test]
+async fn picking_an_option_that_needs_outside_help_waits_unless_told_to_go_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = FlowBenchPaths::resolve(Some(dir.path()));
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_file).unwrap();
+    // No background loops: tasks stay where the decision puts them.
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths,
+        GitHubClient::new("http://127.0.0.1:9"),
+    );
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "octocat".to_string(),
+            name: "demo".to_string(),
+            github_url: None,
+            local_repo_path: dir.path().to_string_lossy().to_string(),
+            default_branch: "main".to_string(),
+            worktree_root: None,
+            enabled: false,
+            poll_interval_secs: 60,
+            issue_filter_query: "is:issue state:open".to_string(),
+            initial_sync_mode: InitialSyncMode::ImportAll,
+            delivery_policy: DeliveryPolicy::default(),
+            pipeline_override: None,
+            commit_conventions: None,
+        })
+        .unwrap();
+
+    let option = |id: &str, external_assist: Option<ExternalAssist>| BlockerOption {
+        id: id.to_string(),
+        label: format!("方案 {id}"),
+        effect: String::new(),
+        description: String::new(),
+        pros: vec![],
+        cons: vec![],
+        effort: EffortRiskLevel::Medium,
+        risk: EffortRiskLevel::Low,
+        external_assist,
+    };
+    let blocked_item = |number: i64| {
+        let (item, _) = store
+            .upsert_discovered_issue(
+                UpsertIssueInput {
+                    repo_id: repo.id.clone(),
+                    external_number: number,
+                    title: "官方帖被过滤".to_string(),
+                    body: "Body".to_string(),
+                    author: "qa".to_string(),
+                    assignees: vec![],
+                    labels: vec![],
+                    html_url: format!("https://github.com/octocat/demo/issues/{number}"),
+                    source_state: "open".to_string(),
+                    source_updated_at: "2026-12-29T06:00:00Z".to_string(),
+                },
+                WorkItemStatus::Queued,
+                "queued",
+            )
+            .unwrap();
+        let blockers = store
+            .create_blockers(
+                &item.id,
+                None,
+                "analysis",
+                &[BlockerSpec {
+                    id: "attribution".to_string(),
+                    category: BlockerCategory::Architecture,
+                    severity: BlockerSeverity::Blocking,
+                    title: "官方帖缺少 Mac 归属".to_string(),
+                    brief: String::new(),
+                    context: String::new(),
+                    impact: String::new(),
+                    resume_target: ResumeTarget::NextStageWithDecision,
+                    recommended_option_id: Some("backend".to_string()),
+                    recommendation_reason: None,
+                    options: vec![
+                        option(
+                            "backend",
+                            Some(ExternalAssist {
+                                party: "社区后端".to_string(),
+                                request: "补齐 Mac 归属".to_string(),
+                                ..Default::default()
+                            }),
+                        ),
+                        option("client", None),
+                    ],
+                    allow_custom_input: true,
+                }],
+            )
+            .unwrap();
+        store
+            .update_work_item_state(
+                &item.id,
+                WorkItemStatus::PausedForDecision,
+                Some("analysis"),
+                25,
+                "分析遇到卡点",
+            )
+            .unwrap();
+        (item.id, blockers[0].id.clone())
+    };
+    let pick = |blocker_id: &str, option: &str, go_on: Option<ResumeTarget>| {
+        SubmitDecisionsRequest {
+            decisions: vec![BlockerDecisionInput {
+                blocker_id: blocker_id.to_string(),
+                selected_option_id: Some(option.to_string()),
+                custom_instruction: None,
+            }],
+            resume_target_override: go_on,
+        }
+    };
+
+    // The decision is kept and the task waits, although the blocker asked for the next stage.
+    let (id, blocker) = blocked_item(1);
+    let waiting = orch
+        .submit_decisions(&id, pick(&blocker, "backend", None))
+        .await
+        .unwrap();
+    assert_eq!(waiting.status, WorkItemStatus::WaitingExternal);
+    assert_eq!(
+        waiting.waiting_external_note.as_deref(),
+        Some("社区后端：官方帖缺少 Mac 归属")
+    );
+    let kept = &store.list_blockers(&id, false).unwrap()[0];
+    assert_eq!(kept.status.as_str(), "resolved");
+    assert_eq!(kept.selected_option_id.as_deref(), Some("backend"));
+
+    // The reply restarts the stage that asked, with both the decision and the reply.
+    let resumed = orch
+        .retry_work_item(&id, None, Some("后端已补齐归属".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, WorkItemStatus::Queued);
+    assert_eq!(resumed.current_stage.as_deref(), Some("analysis"));
+    let handed_over =
+        flowbench_core::format_user_decisions_markdown(&store.list_blockers(&id, false).unwrap());
+    assert!(handed_over.contains("补齐 Mac 归属"), "{handed_over}");
+    assert!(handed_over.contains("后端已补齐归属"), "{handed_over}");
+
+    // Naming where to continue goes on without waiting, and says so to the next stage.
+    let (id, blocker) = blocked_item(2);
+    let going_on = orch
+        .submit_decisions(
+            &id,
+            pick(&blocker, "backend", Some(ResumeTarget::NextStageWithDecision)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(going_on.status, WorkItemStatus::Queued);
+    assert_eq!(going_on.current_stage.as_deref(), Some("plan"));
+    assert_eq!(
+        store.list_blockers(&id, false).unwrap()[0]
+            .custom_instruction
+            .as_deref(),
+        Some("不等待外部协助，直接继续")
+    );
+
+    // Options that need nobody else go on as before.
+    let (id, blocker) = blocked_item(3);
+    let independent = orch
+        .submit_decisions(&id, pick(&blocker, "client", None))
+        .await
+        .unwrap();
+    assert_eq!(independent.status, WorkItemStatus::Queued);
+    assert_eq!(independent.current_stage.as_deref(), Some("plan"));
 }

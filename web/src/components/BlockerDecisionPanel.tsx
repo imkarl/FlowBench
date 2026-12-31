@@ -5,6 +5,7 @@ import type {
   BlockerOption,
   DecisionBlocker,
   EffortRiskLevel,
+  ExternalAssist,
   ResumeTarget,
   WaitExternalPayload,
 } from '../types';
@@ -107,6 +108,27 @@ function ProsCons({ option }: { option: BlockerOption }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+function AssistDetails({ assist }: { assist: ExternalAssist }) {
+  const rows = [
+    ['需要对方做', assist.request],
+    ['依据', assist.evidence],
+    ['完成标准', assist.done_when],
+  ];
+  return (
+    <span className="mt-2 block space-y-1 text-[13px] leading-relaxed text-muted">
+      {rows.map(
+        ([label, text]) =>
+          text && (
+            <span key={label} className="block whitespace-pre-line [overflow-wrap:anywhere]">
+              <span className="text-faint">{label}：</span>
+              <InlineCode text={text} />
+            </span>
+          ),
+      )}
+    </span>
   );
 }
 
@@ -214,6 +236,12 @@ function BlockerQuestion({
                     <InlineCode text={option.effect} />
                   </span>
                 )}
+                {option.external_assist && (
+                  <span className="mt-0.5 block text-[13px] text-warn">
+                    需要外部协助
+                    {option.external_assist.party && `：${option.external_assist.party}`}
+                  </span>
+                )}
                 {/* Without an effect the description has to stand in for it, if only its start. */}
                 {option.description && (detailed || !option.effect) && (
                   <span
@@ -232,6 +260,9 @@ function BlockerQuestion({
                   </span>
                 )}
                 {detailed && <ProsCons option={option} />}
+                {detailed && option.external_assist && (
+                  <AssistDetails assist={option.external_assist} />
+                )}
               </span>
             </label>
           );
@@ -389,6 +420,19 @@ export function BlockerDecisionPanel({
     (b) => b.recommended_option_id && choiceOf(b) === b.recommended_option_id && !noteOf(b),
   );
 
+  const needsAssist = open.some(
+    (b) => b.options.find((o) => o.id === choiceOf(b))?.external_assist,
+  );
+  // Naming where to continue means going on without the outside help.
+  const waitsForAssist = needsAssist && resumeOverride === 'auto';
+  const submitLabel = waitsForAssist
+    ? followsAdvice
+      ? '采纳并等待协助'
+      : '确认并等待协助'
+    : followsAdvice
+      ? '采纳推荐并继续'
+      : '确认并继续';
+
   const submit = () =>
     onSubmit({
       decisions: open.map((b) => ({
@@ -430,13 +474,17 @@ export function BlockerDecisionPanel({
             onChange={(e) => setResumeOverride(e.target.value as 'auto' | ResumeTarget)}
             className="fb-select w-auto"
           >
-            <option value="auto">按建议继续</option>
-            <option value="next_stage_with_decision">进入下一阶段</option>
-            <option value="current_stage_rerun">重跑当前阶段</option>
+            <option value="auto">{needsAssist ? '等待外部协助' : '按建议继续'}</option>
+            <option value="next_stage_with_decision">
+              {needsAssist ? '不等待，进入下一阶段' : '进入下一阶段'}
+            </option>
+            <option value="current_stage_rerun">
+              {needsAssist ? '不等待，重跑当前阶段' : '重跑当前阶段'}
+            </option>
           </select>
         </label>
         <div className="ml-auto flex flex-wrap gap-2">
-          {onWaitExternal && (
+          {onWaitExternal && !waitsForAssist && (
             <button
               type="button"
               disabled={isSubmitting}
@@ -452,7 +500,7 @@ export function BlockerDecisionPanel({
             onClick={submit}
             className="fb-btn-primary"
           >
-            {isSubmitting ? '提交中...' : followsAdvice ? '采纳推荐并继续' : '确认并继续'}
+            {isSubmitting ? '提交中...' : submitLabel}
           </button>
         </div>
       </div>

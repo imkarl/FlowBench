@@ -269,6 +269,53 @@ describe('Workbench Components', () => {
     });
   });
 
+  it('waits for outside help when the picked option needs it, unless told to go on', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const [first, second] = SAMPLE_BLOCKER.options;
+    const blocker: DecisionBlocker = {
+      ...SAMPLE_BLOCKER,
+      options: [
+        {
+          ...first!,
+          external_assist: {
+            party: '社区后端',
+            request: '给官方帖补齐 Mac 归属',
+            evidence: '接口返回空列表',
+            done_when: '筛选 Mac 时能返回官方帖',
+          },
+        },
+        second!,
+      ],
+    };
+    render(
+      <BlockerDecisionPanel
+        blockers={[blocker]}
+        isSubmitting={false}
+        onSubmit={onSubmit}
+        onWaitExternal={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('需要外部协助：社区后端')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '等待外部回复…' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '方案详情' }));
+    expect(screen.getByText('筛选 Mac 时能返回官方帖')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '采纳并等待协助' }));
+    expect(onSubmit.mock.lastCall![0].resume_target_override).toBeUndefined();
+
+    await user.selectOptions(screen.getByLabelText('恢复策略'), '不等待，进入下一阶段');
+    await user.click(screen.getByRole('button', { name: '采纳推荐并继续' }));
+    expect(onSubmit.mock.lastCall![0].resume_target_override).toBe('next_stage_with_decision');
+
+    // An option that needs nobody else is not affected.
+    await user.selectOptions(screen.getByLabelText('恢复策略'), '不等待，进入下一阶段');
+    await user.click(screen.getByRole('radio', { name: second!.label }));
+    expect(screen.getByRole('option', { name: '按建议继续' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '等待外部回复…' })).toBeInTheDocument();
+  });
+
   it('fits images to the fixed preview stage and handles Safari gesture and keyboard zoom in ImagePreviewModal', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

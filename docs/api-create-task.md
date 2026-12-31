@@ -142,7 +142,7 @@ curl -sS -G http://127.0.0.1:1024/api/v1/work-items \
 | `preparing`、`analyzing`、`planning`、`implementing`、`verifying`、`integrating` | 执行中 | 等待 |
 | `paused_for_decision` | 遇到卡点，等待决策 | 告知用户，由用户决策 |
 | `awaiting_approval` | 等待审批 | 告知用户，由用户审批 |
-| `paused_by_user`、`waiting_external` | 已手动暂停，或等待外部回复 | 告知用户，不要自行恢复 |
+| `paused_by_user`、`waiting_external` | 已手动暂停，或等待外部回复、外部协助 | 告知用户，不要自行恢复 |
 | `delivered`、`completed` | 已交付、已完成 | 结束 |
 | `failed`、`cancelled` | 失败、已取消 | 结束，并向用户说明 `status_summary` |
 

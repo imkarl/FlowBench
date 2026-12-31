@@ -52,7 +52,13 @@ pub const DEFAULT_GLOBAL_GUARDRAILS: &str = r#"# FlowBench Autonomous Stage Cont
 1. 分开写给人看的摘要与给后续阶段用的依据：`title` 与 `brief` 供不读代码的人快速决策，用大白话写清现象和要决定什么，`brief` 80 字以内，不写文件路径、函数名和字段名；`context`（结合具体文件路径与行号的事实依据）与 `impact`（影响面）写技术细节，不必为了简短而省略关键事实；
 2. 提供 **2~4 个具体、可执行的可选方案**（`options`），为**每个方案**写明 `label`（方案名，20 字以内）、`effect`（选了之后会怎样，包括主要代价，40 字以内，同样用大白话）、`description`（具体做法，供后续阶段执行）、`pros` 与 `cons`（各最多 2 条，每条一句话）、`effort`（`low|medium|high`）和 `risk`（`low|medium|high`）；
 3. 若确实存在综合更优方案，填写 `recommended_option_id` 与 `recommendation_reason`（50 字以内，不重复方案内容；`label` 中不要再写“推荐”）；若确属纯产品偏好无客观优劣，将 `recommended_option_id` 设为 `null`。
-4. 标明 `resume_target`：`current_stage_rerun`（需结合用户决策重跑当前阶段）或 `next_stage_with_decision`（当前阶段信息已齐备，拿到决策即可直接推进下一阶段）。"#;
+4. 标明 `resume_target`：`current_stage_rerun`（需结合用户决策重跑当前阶段）或 `next_stage_with_decision`（当前阶段信息已齐备，拿到决策即可直接推进下一阶段）。
+5. 若某个方案必须先由**本仓库之外的人**完成工作才能落地（如其他团队修改接口或数据、提供凭据或素材、协助复测），为该方案填写 `external_assist`，内容要能直接转发给对方，对方看不到本任务和本仓代码：
+   - `party`：找谁协助，20 字以内；
+   - `request`：需要对方做什么，写清背景和具体事项；
+   - `evidence`：支撑请求的事实，如接口、参数、实际返回和复现步骤，严禁包含密钥、Token 等敏感信息；
+   - `done_when`：可核验的完成标准。
+   选中这类方案后任务会挂起，恢复后重跑当前阶段。只靠本仓库就能完成的方案填 `null`；存在可行的纯本仓库方案时一并列出，供用户取舍。"#;
 
 pub const DEFAULT_ANALYSIS_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 
@@ -664,6 +670,12 @@ pub fn format_user_decisions_markdown(blockers: &[DecisionBlocker]) -> String {
                     "- **用户选择**: `{}` — {}\n  - 方案说明: {}\n",
                     opt.id, opt.label, opt.description
                 ));
+                if let Some(assist) = &opt.external_assist {
+                    out.push_str(&format!(
+                        "- **依赖外部协助**: {}\n  - 请求内容: {}\n  - 完成标准: {}\n  - 处理要求: 先核实外部工作是否已达到完成标准，并以用户的补充信息和指令为准；尚未完成且用户没有要求直接继续时，重新作为卡点上报，不要假定已完成\n",
+                        assist.party, assist.request, assist.done_when
+                    ));
+                }
             } else {
                 out.push_str(&format!("- **用户选择**: `{opt_id}`\n"));
             }
@@ -680,6 +692,17 @@ pub fn format_user_decisions_markdown(blockers: &[DecisionBlocker]) -> String {
 /// Returns the JSON Schema (Draft 7 compatible) used with `--json-schema` / `--output-schema`.
 /// `fix_summary_limit` is the length asked for in the description of `fix_summary`.
 pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> serde_json::Value {
+    let external_assist_schema = json!({
+        "type": ["object", "null"],
+        "description": "仅当方案必须先由本仓库之外的人完成工作才能落地时填写，否则为 null。内容要能直接转发给对方，对方看不到本任务和本仓代码",
+        "required": ["party", "request", "evidence", "done_when"],
+        "properties": {
+            "party": { "type": "string", "description": "找谁协助，20 字以内" },
+            "request": { "type": "string", "description": "需要对方做什么，写清背景和具体事项" },
+            "evidence": { "type": "string", "description": "支撑请求的事实：接口、参数、实际返回、复现步骤。不含密钥、Token 等敏感信息" },
+            "done_when": { "type": "string", "description": "可核验的完成标准" }
+        }
+    });
     let blocker_schema = json!({
         "type": "array",
         "items": {
@@ -713,7 +736,8 @@ pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> ser
                             "pros": { "type": "array", "description": "优点，最多 2 条，每条一句话", "items": { "type": "string" } },
                             "cons": { "type": "array", "description": "缺点，最多 2 条，每条一句话", "items": { "type": "string" } },
                             "effort": { "type": "string", "enum": ["low", "medium", "high"] },
-                            "risk": { "type": "string", "enum": ["low", "medium", "high"] }
+                            "risk": { "type": "string", "enum": ["low", "medium", "high"] },
+                            "external_assist": external_assist_schema
                         }
                     }
                 }

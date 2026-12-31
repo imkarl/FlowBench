@@ -42,7 +42,8 @@ GitHub Search API (ETag + 速率感知) ──▶ flowbench-github ──▶ flo
 2. **卡点态启停守卫**：处于 `paused_for_decision` 状态的任务严禁手动暂停或手动恢复（REST API 返回 `409 Conflict`；批量 `pause-all` / `resume-all` 自动跳过并在响应 `skipped_decision_ids` 中报告）。
 3. **永不删记录与防重触发**：单条或批量暂停、恢复、取消仅变更状态并优雅终止进程组，严格保留数据库记录、阶段日志、卡点方案、Worktree 与终端恢复命令；已取消的 Issue 不会被后续 GitHub 轮询自动重新入队。
 4. **端口配置优先级**：`--host/--port` > `FLOWBENCH_HOST`/`FLOWBENCH_PORT` > `config.toml` > 默认 `127.0.0.1:1024`。非回环监听（如 `0.0.0.0`）自动强制启用 Bearer Token 鉴权。
-5. **限额自动切换与跨 Agent 接力**：每个流水线阶段（及 `import_enrich`）支持配置任意长度的有序 Agent 优先级列表（`spec` + `fallback_specs`）。**仅在触发限额 / 配额耗尽时**自动切换：将受限 Agent/模型写入持久化共享冷却池 `agent_cooldowns`（优先读取精确 `resetsAt` 时间戳），若中途已产生进展或代码改动则将清洗后的会话交接摘录写入 `.flowbench/runs/<run_id>/handoff_transcript.md` 并附带 Worktree 现场交由下一优先级 Agent 接力续跑；当所有候选均处于冷却时，任务自动进入 `waiting_quota` 释放并发槽位并在冷却到期或手动解除冷却后自动唤醒继续执行。超时、权限被拒、普通崩溃与业务卡点不触发切换。
+5. **外部协助挂起**：卡点方案若要由本仓库之外的人先完成工作，Agent 会在方案的 `external_assist` 中写明协助方、请求内容、依据和完成标准。选中这类方案并提交后，决策照常记录，任务转为 `waiting_external`，任务页持续显示可复制的协助内容；恢复时重跑提出卡点的阶段，并带上原决策与用户补充的答复。提交时若指定了 `resume_target_override`，则不等待、直接继续。这类方案不参与低风险自动采纳。
+6. **限额自动切换与跨 Agent 接力**：每个流水线阶段（及 `import_enrich`）支持配置任意长度的有序 Agent 优先级列表（`spec` + `fallback_specs`）。**仅在触发限额 / 配额耗尽时**自动切换：将受限 Agent/模型写入持久化共享冷却池 `agent_cooldowns`（优先读取精确 `resetsAt` 时间戳），若中途已产生进展或代码改动则将清洗后的会话交接摘录写入 `.flowbench/runs/<run_id>/handoff_transcript.md` 并附带 Worktree 现场交由下一优先级 Agent 接力续跑；当所有候选均处于冷却时，任务自动进入 `waiting_quota` 释放并发槽位并在冷却到期或手动解除冷却后自动唤醒继续执行。超时、权限被拒、普通崩溃与业务卡点不触发切换。
 
 ## 4. 从在线表格导入任务
 

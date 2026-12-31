@@ -1,8 +1,16 @@
 import { Copy } from 'lucide-react';
 import { useToast } from './ToastProvider';
 
-/** `label` names what is copied, e.g. "分支名". */
-export function CopyButton({ label, text }: { label: string; text: string }) {
+/** `label` names what is copied, e.g. "分支名". With a `caption` it is a full button, not an icon. */
+export function CopyButton({
+  label,
+  text,
+  caption,
+}: {
+  label: string;
+  text: string;
+  caption?: string;
+}) {
   const { pushToast } = useToast();
   const copy = async () => {
     try {
@@ -18,9 +26,10 @@ export function CopyButton({ label, text }: { label: string; text: string }) {
       aria-label={`复制${label}`}
       title={`复制${label}`}
       onClick={() => void copy()}
-      className="fb-icon-btn h-6 w-6"
+      className={caption ? 'fb-btn-secondary' : 'fb-icon-btn h-6 w-6'}
     >
       <Copy className="h-3.5 w-3.5" />
+      {caption}
     </button>
   );
 }

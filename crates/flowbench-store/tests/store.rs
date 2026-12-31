@@ -105,6 +105,7 @@ fn pause_resume_cancel_and_decision_guards_work() {
                     cons: vec!["Short".to_string()],
                     effort: EffortRiskLevel::Low,
                     risk: EffortRiskLevel::Low,
+                    external_assist: None,
                 }],
                 allow_custom_input: true,
             }],

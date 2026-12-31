@@ -101,6 +101,7 @@ async fn paused_for_decision_returns_409_and_port_validation_rejects_conflict() 
                     cons: vec!["Con".to_string()],
                     effort: EffortRiskLevel::Low,
                     risk: EffortRiskLevel::Low,
+                    external_assist: None,
                 }],
                 allow_custom_input: true,
             }],

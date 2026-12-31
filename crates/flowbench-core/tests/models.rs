@@ -236,6 +236,7 @@ fn blocker_policy_and_auto_resolve_guardrails_enforce_strict_safety() {
                 cons: vec!["Slightly taller".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-b".to_string(),
@@ -246,6 +247,7 @@ fn blocker_policy_and_auto_resolve_guardrails_enforce_strict_safety() {
                 cons: vec!["Truncates English".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -277,6 +279,14 @@ fn blocker_policy_and_auto_resolve_guardrails_enforce_strict_safety() {
     let mut med_risk = eligible.clone();
     med_risk.options[0].risk = EffortRiskLevel::Medium;
     assert!(evaluate_auto_resolvable_blocker(&med_risk, StageKind::Analysis).is_none());
+
+    let mut needs_help = eligible.clone();
+    needs_help.options[0].external_assist = Some(ExternalAssist {
+        party: "社区后端".to_string(),
+        request: "补齐 Mac 归属".to_string(),
+        ..Default::default()
+    });
+    assert!(evaluate_auto_resolvable_blocker(&needs_help, StageKind::Analysis).is_none());
 
     let mut synth = eligible.clone();
     synth.id = "blk-runtime-analysis".to_string();
@@ -330,4 +340,29 @@ fn archive_guard_only_allows_completed_and_delivered_statuses() {
             non_archivable
         );
     }
+}
+
+#[test]
+fn external_assist_without_a_request_is_ignored() {
+    let parse = |assist: serde_json::Value| -> Option<ExternalAssist> {
+        let mut option = serde_json::json!({ "id": "a", "label": "A" });
+        if !assist.is_null() {
+            option["external_assist"] = assist;
+        }
+        serde_json::from_value::<BlockerOption>(option)
+            .unwrap()
+            .external_assist
+    };
+    assert_eq!(parse(serde_json::Value::Null), None);
+    assert_eq!(parse(serde_json::json!({})), None);
+    assert_eq!(parse(serde_json::json!({ "party": "后端", "request": " " })), None);
+    let assist = parse(serde_json::json!({ "party": "后端", "request": "补字段" })).unwrap();
+    assert_eq!(assist.party, "后端");
+    assert_eq!(assist.done_when, "");
+
+    let explicit_null: BlockerOption = serde_json::from_value(
+        serde_json::json!({ "id": "a", "label": "A", "external_assist": null }),
+    )
+    .unwrap();
+    assert!(explicit_null.external_assist.is_none());
 }

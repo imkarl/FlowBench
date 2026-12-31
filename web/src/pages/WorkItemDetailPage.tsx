@@ -21,6 +21,7 @@ import { CopyButton } from '../components/CopyButton';
 import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { DeliveryPanel, type DeliverPayload } from '../components/DeliveryPanel';
 import { DiffViewer } from '../components/DiffViewer';
+import { ExternalAssistCard, MessageToSend } from '../components/ExternalAssistCard';
 import { ImagePreviewProvider } from '../components/ImagePreviewProvider';
 import { Menu } from '../components/Menu';
 import { ResumeActions } from '../components/ResumeActions';
@@ -43,6 +44,7 @@ import { useEventStream } from '../hooks/useEventStream';
 import { useWorkItemActions } from '../hooks/useWorkItemActions';
 import {
   isProblemWorkItem,
+  type DecisionBlocker,
   type FlowBenchEvent,
   type ProgressCheckpoint,
   type StageKind,
@@ -50,6 +52,7 @@ import {
   type WorkItem,
   type WorkItemDetail,
 } from '../types';
+import { assistTopics, putOffQuestions, questionMessage } from '../utils/externalAssist';
 import { formatResetTime } from '../utils/pipeline';
 import { workspaceSummary } from '../utils/workspace';
 import {
@@ -278,8 +281,16 @@ function TaskDetail({
 
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="min-w-0 space-y-4">
-          {isWaiting && <WaitingPanel item={item} repoId={repository?.id} onChanged={refresh} />}
+          {isWaiting && (
+            <WaitingPanel
+              item={item}
+              blockers={blockers}
+              repoId={repository?.id}
+              onChanged={refresh}
+            />
+          )}
           {isWaitingQuota && <WaitingQuotaPanel item={item} onChanged={refresh} />}
+          {(isDecision || isWaiting) && <ExternalAssistCard topics={assistTopics(blockers)} />}
 
           <Tabs<DetailTab>
             label="任务内容"
@@ -520,10 +531,12 @@ function Checkpoints({ checkpoints }: { checkpoints: ProgressCheckpoint[] }) {
 
 function WaitingPanel({
   item,
+  blockers,
   repoId,
   onChanged,
 }: {
   item: WorkItem;
+  blockers: DecisionBlocker[];
   repoId?: string;
   onChanged: () => void;
 }) {
@@ -574,6 +587,9 @@ function WaitingPanel({
           </button>
         )}
       </div>
+      {putOffQuestions(blockers).map((b) => (
+        <MessageToSend key={b.id} label="待确认的内容" text={questionMessage(b)} />
+      ))}
       <div className="flex flex-wrap items-end gap-2">
         <textarea
           aria-label="补充外部回复信息"

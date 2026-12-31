@@ -68,6 +68,8 @@ pub struct WorkItemCommits {
 
 const MAX_REPLAY_EVENTS: usize = 500;
 const MAX_AUTO_INTEGRATE_BRANCH_MOVED_RETRIES: u32 = 5;
+/// Added to a decision whose option needs outside help when the user goes on without waiting.
+const SKIP_ASSIST_NOTE: &str = "不等待外部协助，直接继续";
 
 /// Local-time schedule for daily orphan upload GC (05:00).
 pub const ORPHAN_UPLOAD_GC_HOUR: u32 = 5;
@@ -2853,7 +2855,7 @@ impl Orchestrator {
     pub async fn submit_decisions(
         &self,
         work_item_id: &str,
-        req: SubmitDecisionsRequest,
+        mut req: SubmitDecisionsRequest,
     ) -> OrchResult<WorkItem> {
         let item = self.store.get_work_item(work_item_id)?;
         if item.status != WorkItemStatus::PausedForDecision {
@@ -2870,6 +2872,22 @@ impl Orchestrator {
         }
 
         let open_before = self.store.list_blockers(work_item_id, true)?;
+        if req.resume_target_override.is_some() {
+            // Later stages are told to report unfinished outside work again, unless the user
+            // chose to go on without it.
+            for decision in &mut req.decisions {
+                let skips_assist = open_before
+                    .iter()
+                    .find(|b| b.id == decision.blocker_id)
+                    .and_then(|b| b.external_assist_of(decision.selected_option_id.as_deref()))
+                    .is_some();
+                if skips_assist {
+                    let note = decision.custom_instruction.as_deref().unwrap_or("").trim();
+                    decision.custom_instruction =
+                        Some(format!("{note}\n{SKIP_ASSIST_NOTE}").trim().to_string());
+                }
+            }
+        }
         let all_after = self.store.resolve_blockers(work_item_id, &req.decisions)?;
         let remaining_open: Vec<&DecisionBlocker> = all_after
             .iter()
@@ -2953,6 +2971,56 @@ impl Orchestrator {
 
         let blocker_stage =
             StageKind::from_db_str(blocker_stage_str).unwrap_or(StageKind::Analysis);
+
+        if req.resume_target_override.is_none() {
+            // Decisions of one run may arrive in several requests, so look at all of them.
+            let run_ids: Vec<&str> = resolved_in_batch
+                .iter()
+                .filter_map(|b| b.stage_run_id.as_deref())
+                .collect();
+            let assists: Vec<String> = all_after
+                .iter()
+                .filter(|b| {
+                    resolved_in_batch.iter().any(|r| r.id == b.id)
+                        || b.stage_run_id
+                            .as_deref()
+                            .is_some_and(|run| run_ids.contains(&run))
+                })
+                .filter_map(|b| {
+                    let assist = b.external_assist_of(b.selected_option_id.as_deref())?;
+                    let party = assist.party.trim();
+                    Some(if party.is_empty() {
+                        b.title.clone()
+                    } else {
+                        format!("{party}：{}", b.title)
+                    })
+                })
+                .collect();
+            if !assists.is_empty() {
+                if blocker_stage == StageKind::Integrate {
+                    // The outside work may change what was verified.
+                    let _ = self
+                        .store
+                        .clear_work_item_integration_verified_sha(work_item_id);
+                }
+                let note = assists.join("；");
+                let summary = if item.is_github_issue() {
+                    format!("已挂起等待外部协助（检测到 Issue 新动态后自动唤醒）：{note}")
+                } else {
+                    format!("已挂起等待外部协助：{note}")
+                };
+                // The current stage runs again afterwards: its findings predate the outside work.
+                return self.suspend_waiting_external(
+                    work_item_id,
+                    blocker_stage.as_str(),
+                    &note,
+                    &item.source_updated_at,
+                    &summary,
+                    "已挂起等待外部协助",
+                    &note,
+                );
+            }
+        }
 
         if blocker_stage == StageKind::Integrate {
             let selected_ids: Vec<&str> = req
@@ -3306,26 +3374,47 @@ impl Orchestrator {
             format!("已挂起等待补充信息：{note}")
         };
 
-        let updated = self.store.mark_work_item_waiting_external(
-            work_item_id,
-            Some(&resume_stage_str),
-            &note,
-            &baseline_updated_at,
-            &summary,
-        )?;
-
         let cp_detail = match &posted_comment_url {
             Some(url) => format!("{note} · 已发表 GitHub 追问评论：{url}"),
             None => note.clone(),
         };
+        self.suspend_waiting_external(
+            work_item_id,
+            &resume_stage_str,
+            &note,
+            &baseline_updated_at,
+            &summary,
+            "已挂起等待外部回复",
+            &cp_detail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn suspend_waiting_external(
+        &self,
+        work_item_id: &str,
+        resume_stage: &str,
+        note: &str,
+        baseline_updated_at: &str,
+        summary: &str,
+        checkpoint_title: &str,
+        checkpoint_detail: &str,
+    ) -> OrchResult<WorkItem> {
+        let updated = self.store.mark_work_item_waiting_external(
+            work_item_id,
+            Some(resume_stage),
+            note,
+            baseline_updated_at,
+            summary,
+        )?;
         let cp = self.store.add_checkpoint(
             work_item_id,
             None,
             CheckpointSource::User,
             CheckpointKind::StateChange,
             Some(updated.overall_progress),
-            "已挂起等待外部回复",
-            Some(&cp_detail),
+            checkpoint_title,
+            Some(checkpoint_detail),
         )?;
         self.emit_event(
             "checkpoint_created",
@@ -7098,6 +7187,7 @@ fn synthesize_integrate_prep_blocker(
                 cons: vec!["需先确认报错原因已排除".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-implement".to_string(),
@@ -7109,6 +7199,7 @@ fn synthesize_integrate_prep_blocker(
                 cons: vec!["需额外执行一轮编码与验证".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
@@ -7120,6 +7211,7 @@ fn synthesize_integrate_prep_blocker(
                 cons: vec!["尚未合并到默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7226,6 +7318,7 @@ fn synthesize_integrate_runtime_blocker(
                 cons: vec!["若超时预算仍不足可能再次超时".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-implement".to_string(),
@@ -7237,6 +7330,7 @@ fn synthesize_integrate_runtime_blocker(
                 cons: vec!["需要重跑一整轮编码与验证".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
@@ -7248,6 +7342,7 @@ fn synthesize_integrate_runtime_blocker(
                 cons: vec!["尚未合入默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7298,6 +7393,7 @@ fn synthesize_integrate_reject_blocker(
                 cons: vec!["需要一轮编码与验证时间".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-rerun-integrate".to_string(),
@@ -7309,6 +7405,7 @@ fn synthesize_integrate_reject_blocker(
                 cons: vec!["需要人工先在 Worktree 内完成修正".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
@@ -7320,6 +7417,7 @@ fn synthesize_integrate_reject_blocker(
                 cons: vec!["尚未合入默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7355,6 +7453,7 @@ fn synthesize_integrate_land_dirty_blocker(
                 cons: vec!["需先在主仓处理上述冲突文件或 Git 状态".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
@@ -7365,6 +7464,7 @@ fn synthesize_integrate_land_dirty_blocker(
                 cons: vec!["尚未更新主仓默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7406,6 +7506,7 @@ fn synthesize_integrate_branch_moved_blocker(
                 cons: vec!["需重新执行一次校验阶段".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
@@ -7416,6 +7517,7 @@ fn synthesize_integrate_branch_moved_blocker(
                 cons: vec!["尚未合入默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7476,6 +7578,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
                 cons: vec!["需执行一轮 Agent 冲突处理与验证".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-implement".to_string(),
@@ -7486,6 +7589,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
                 cons: vec!["需重跑一轮编码与验证".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-back-to-approval".to_string(),
@@ -7496,6 +7600,7 @@ fn synthesize_integrate_branch_moved_conflict_blocker(
                 cons: vec!["尚未合入默认分支".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7529,6 +7634,7 @@ fn synthesize_integrate_push_failed_blocker(
                 cons: vec!["需确保网络、凭据或分支保护权限正常".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-complete-local-only".to_string(),
@@ -7539,6 +7645,7 @@ fn synthesize_integrate_push_failed_blocker(
                 cons: vec!["远端 origin 暂未更新".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7570,6 +7677,7 @@ fn synthesize_prepare_blocker(local_repo_path: &str, err: &anyhow::Error) -> Blo
                 cons: vec!["需先确认本地仓库路径与分支配置正确".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-manual".to_string(),
@@ -7581,6 +7689,7 @@ fn synthesize_prepare_blocker(local_repo_path: &str, err: &anyhow::Error) -> Blo
                 cons: vec!["需要一次手动终端操作".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7619,6 +7728,7 @@ fn synthesize_runtime_blocker(
                 cons: vec!["若是确定性环境缺陷可能再次触发卡点".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-takeover".to_string(),
@@ -7629,6 +7739,7 @@ fn synthesize_runtime_blocker(
                 cons: vec!["需要人工终端操作".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7662,6 +7773,7 @@ fn synthesize_approval_gate_blocker(stage: StageKind, output: &Value) -> Blocker
                 cons: vec!["需确认当前产物符合预期".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-revise".to_string(),
@@ -7672,6 +7784,7 @@ fn synthesize_approval_gate_blocker(stage: StageKind, output: &Value) -> Blocker
                 cons: vec!["额外消耗一次阶段运行时间".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,
@@ -7711,6 +7824,7 @@ fn synthesize_max_fix_loop_blocker(
                 cons: vec!["需额外一轮 Implement + Verify 耗时".to_string()],
                 effort: EffortRiskLevel::Low,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
             },
             BlockerOption {
                 id: "opt-proceed-approval".to_string(),
@@ -7722,6 +7836,7 @@ fn synthesize_max_fix_loop_blocker(
                 cons: vec!["存在未通过的审查项，需人工兜底".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Medium,
+                external_assist: None,
             },
         ],
         allow_custom_input: true,

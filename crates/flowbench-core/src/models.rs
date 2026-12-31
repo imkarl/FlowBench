@@ -1536,6 +1536,33 @@ pub enum EffortRiskLevel {
     High,
 }
 
+/// What someone outside this repository has to do before an option can be carried out. Written so
+/// that it can be forwarded as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAssist {
+    /// Who has to help, e.g. a team or a role.
+    #[serde(default)]
+    pub party: String,
+    #[serde(default)]
+    pub request: String,
+    /// Facts backing the request: endpoints, parameters, actual responses, reproduction steps.
+    #[serde(default)]
+    pub evidence: String,
+    /// How to tell that the work is done.
+    #[serde(default)]
+    pub done_when: String,
+}
+
+/// Agents may fill in an empty object where nothing is needed; without a request there is nothing
+/// to wait for.
+fn deserialize_external_assist<'de, D>(deserializer: D) -> Result<Option<ExternalAssist>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<ExternalAssist>::deserialize(deserializer)?
+        .filter(|assist| !assist.request.trim().is_empty()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockerOption {
     pub id: String,
@@ -1555,6 +1582,13 @@ pub struct BlockerOption {
     pub effort: EffortRiskLevel,
     #[serde(default)]
     pub risk: EffortRiskLevel,
+    /// Set when the option depends on work outside this repository. Picking it suspends the task.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_external_assist",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_assist: Option<ExternalAssist>,
 }
 
 /// Raw blocker specification emitted by an Agent or synthesized by the Orchestrator.
@@ -1643,6 +1677,18 @@ pub struct DecisionBlocker {
     pub created_at: DateTime<Utc>,
 }
 
+impl DecisionBlocker {
+    /// The outside help required by option `option_id`, if any.
+    pub fn external_assist_of(&self, option_id: Option<&str>) -> Option<&ExternalAssist> {
+        let option_id = option_id?;
+        self.options
+            .iter()
+            .find(|o| o.id == option_id)?
+            .external_assist
+            .as_ref()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockerDecisionInput {
     pub blocker_id: String,
@@ -1655,6 +1701,7 @@ pub struct BlockerDecisionInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitDecisionsRequest {
     pub decisions: Vec<BlockerDecisionInput>,
+    /// Where to continue. Also means not to wait for the outside help a picked option asks for.
     #[serde(default)]
     pub resume_target_override: Option<ResumeTarget>,
 }
@@ -1712,7 +1759,10 @@ pub fn evaluate_auto_resolvable_blocker(
         return None;
     }
     let opt = blocker.options.iter().find(|o| o.id == rec_id)?;
-    if opt.effort == EffortRiskLevel::Low && opt.risk == EffortRiskLevel::Low {
+    if opt.effort == EffortRiskLevel::Low
+        && opt.risk == EffortRiskLevel::Low
+        && opt.external_assist.is_none()
+    {
         Some(opt)
     } else {
         None

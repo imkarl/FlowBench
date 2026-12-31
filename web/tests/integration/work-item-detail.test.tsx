@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { ToastProvider } from '../../src/components/ToastProvider';
+import { SAMPLE_BLOCKER } from '../fixtures/workbench';
 import { resetEventStreamHub } from '../helpers/eventStream';
 import { WorkItemDetailPage } from '../../src/pages/WorkItemDetailPage';
 
@@ -131,6 +132,105 @@ describe('WorkItemDetailPage', () => {
         expect.objectContaining({ method: 'DELETE' }),
       );
     });
+
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['paused_for_decision', 'open', '选择此方案时需要'],
+    ['waiting_external', 'resolved', '已选方案'],
+  ])('shows who has to help and what to send them while %s', async (status, blocker, picked) => {
+    const user = userEvent.setup();
+    const [option] = SAMPLE_BLOCKER.options;
+    const detail = {
+      work_item: {
+        id: 'repo1#problem-2',
+        source_kind: 'problem',
+        repo_id: 'repo1',
+        external_number: 2,
+        title: '官方帖被过滤',
+        body: '正文',
+        author: 'local',
+        assignees: [],
+        labels: [],
+        html_url: '',
+        source_state: 'open',
+        source_updated_at: '2026-12-28T00:00:00Z',
+        status,
+        waiting_external_note: '社区后端：官方帖缺少 Mac 归属',
+        current_stage: 'analysis',
+        overall_progress: 25,
+        status_summary: '已挂起等待外部协助',
+        open_blocker_count: 0,
+        fix_loop_count: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0,
+        created_at: '2026-12-28T00:00:00Z',
+        updated_at: '2026-12-28T00:00:00Z',
+      },
+      repository: null,
+      stage_runs: [],
+      blockers: [
+        {
+          ...SAMPLE_BLOCKER,
+          status: blocker,
+          selected_option_id: blocker === 'resolved' ? option!.id : null,
+          options: [
+            {
+              ...option!,
+              external_assist: {
+                party: '社区后端',
+                request: '给官方帖补齐 Mac 归属',
+                evidence: '接口返回空列表',
+                done_when: '筛选 Mac 时能返回官方帖',
+              },
+            },
+          ],
+        },
+      ],
+      checkpoints: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(detail), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+    vi.stubGlobal(
+      'EventSource',
+      class {
+        addEventListener() {}
+        close() {}
+      },
+    );
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/work-items/repo1%23problem-2']}>
+            <Routes>
+              <Route path="/work-items/:id" element={<WorkItemDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = within(await screen.findByRole('region', { name: '外部协助' }));
+    expect(card.getByText('社区后端')).toBeInTheDocument();
+    expect(card.getByText(`${picked}：${option!.label}`)).toBeInTheDocument();
+    const message = card.getByText(/给官方帖补齐 Mac 归属/).textContent;
+    expect(message).toContain('筛选 Mac 时能返回官方帖');
+    // What is copied is what is shown.
+    await user.click(card.getByRole('button', { name: '复制发给协助方的内容' }));
+    expect(await navigator.clipboard.readText()).toBe(message);
 
     vi.unstubAllGlobals();
   });

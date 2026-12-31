@@ -33,6 +33,12 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
             cons: vec!["Fails past 30s".to_string()],
             effort: EffortRiskLevel::Low,
             risk: EffortRiskLevel::Low,
+            external_assist: Some(ExternalAssist {
+                party: "平台后端".to_string(),
+                request: "放宽网关超时".to_string(),
+                evidence: String::new(),
+                done_when: "网关超时不低于 30s".to_string(),
+            }),
         }],
         recommended_option_id: Some("opt-a".to_string()),
         recommendation_reason: Some("Minimal blast radius".to_string()),
@@ -46,6 +52,9 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
     let decisions_md = format_user_decisions_markdown(&[blocker]);
     assert!(decisions_md.contains("Option A: keep 30s bound"));
     assert!(decisions_md.contains("Add unit test for 429 jitter"));
+    assert!(decisions_md.contains("**依赖外部协助**: 平台后端"));
+    assert!(decisions_md.contains("放宽网关超时"));
+    assert!(decisions_md.contains("网关超时不低于 30s"));
 
     let ctx = PromptRenderContext {
         issue: IssueContext {
@@ -199,6 +208,7 @@ fn filters_synthetic_runtime_and_gate_blockers_without_custom_notes() {
             cons: vec![],
             effort: EffortRiskLevel::Low,
             risk: EffortRiskLevel::Low,
+            external_assist: None,
         }],
         recommended_option_id: Some("opt-rerun".to_string()),
         recommendation_reason: None,

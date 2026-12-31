@@ -21,9 +21,13 @@ export function useDecisionActions(
 
   const decisionMut = useMutation({
     mutationFn: (payload: DecisionPayload) => api.submitDecisions(workItemId, payload),
-    onSuccess: () => {
+    onSuccess: (updated) => {
       settled();
-      pushToast('success', '决策已提交', '任务会带着你的选择继续');
+      if (updated.status === 'waiting_external') {
+        pushToast('success', '决策已提交，等待外部协助', '可在任务页复制协助内容');
+      } else {
+        pushToast('success', '决策已提交', '任务会带着你的选择继续');
+      }
     },
     onError: (e: Error) => pushToast('error', '提交决策失败', e.message),
   });

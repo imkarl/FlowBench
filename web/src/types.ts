@@ -374,6 +374,14 @@ export interface StageTiming {
   running_since?: string | null;
 }
 
+/** Work someone outside the repository has to do first, written to be forwarded as it is. */
+export interface ExternalAssist {
+  party: string;
+  request: string;
+  evidence: string;
+  done_when: string;
+}
+
 export interface BlockerOption {
   id: string;
   label: string;
@@ -384,6 +392,8 @@ export interface BlockerOption {
   cons: string[];
   effort: EffortRiskLevel;
   risk: EffortRiskLevel;
+  /** Picking an option that has this suspends the task until the outside work is done. */
+  external_assist?: ExternalAssist | null;
 }
 
 export interface DecisionBlocker {
