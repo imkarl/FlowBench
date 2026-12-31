@@ -7,6 +7,7 @@ import {
   WORKSPACE_RESOURCES,
   workspaceSummary,
 } from '../utils/workspace';
+import { ConfirmDialog } from './ConfirmDialog';
 import { CopyButton } from './CopyButton';
 
 const RESOURCE_ICON = { worktree: FolderGit2, branch: GitBranch, files: FileText };
@@ -48,6 +49,16 @@ const CLEANABLE: WorkItemStatus[] = [
   'cancelled',
 ];
 
+/**
+ * The task was given up, or put away without being merged by FlowBench. The ordinary cleanup would
+ * refuse such a branch, so discarding the work is offered instead.
+ */
+function isAbandoned({ work_item: item, integration }: WorkItemDetail): boolean {
+  if (item.status === 'cancelled' || item.status === 'failed') return true;
+  const landed = item.status === 'completed' && Boolean(integration?.verified_head_sha);
+  return Boolean(item.archived_at) && !landed;
+}
+
 /** The end of a path identifies the task; its beginning is the same for all of them. */
 function shortPath(path: string): string {
   const parts = path.split('/');
@@ -63,10 +74,13 @@ export function WorkspaceCard({
   detail,
   isCleaning,
   onCleanup,
+  onDiscard,
 }: {
   detail: WorkItemDetail;
   isCleaning: boolean;
   onCleanup: () => void;
+  /** Asked to remove everything, including work that is not merged. */
+  onDiscard: () => void;
 }) {
   const { work_item: item, integration, repository } = detail;
   const summary = workspaceSummary(item);
@@ -130,7 +144,18 @@ export function WorkspaceCard({
 
       {anyLeft ? (
         <div className="space-y-2 border-t border-line px-4 py-3">
-          {CLEANABLE.includes(item.status) ? (
+          {!CLEANABLE.includes(item.status) ? (
+            <p className="text-xs text-faint">任务还会用到这些内容，处理完后可以清理</p>
+          ) : isAbandoned(detail) ? (
+            <button
+              type="button"
+              disabled={isCleaning}
+              onClick={onDiscard}
+              className="fb-btn-secondary w-full text-danger"
+            >
+              {isCleaning ? '清理中...' : '放弃改动并清理'}
+            </button>
+          ) : (
             <>
               <button
                 type="button"
@@ -144,8 +169,6 @@ export function WorkspaceCard({
                 分支合入 {repository?.default_branch || 'main'} 后才能清理，未合入的改动不会被删除
               </p>
             </>
-          ) : (
-            <p className="text-xs text-faint">任务还会用到这些内容，处理完后可以清理</p>
           )}
         </div>
       ) : (
@@ -160,5 +183,39 @@ export function WorkspaceCard({
         )
       )}
     </section>
+  );
+}
+
+/** Asks before removing work that was never merged. Rendered by the page, above its sidebar. */
+export function DiscardWorkspaceDialog({
+  open,
+  defaultBranch,
+  pending,
+  onConfirm,
+  onClose,
+}: {
+  open: boolean;
+  defaultBranch: string;
+  pending: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <ConfirmDialog
+      open={open}
+      title="放弃改动并清理？"
+      confirmLabel="放弃并清理"
+      pendingLabel="清理中..."
+      pending={pending}
+      onConfirm={onConfirm}
+      onClose={onClose}
+    >
+      <p className="text-fg">
+        未提交的改动和未合入 {defaultBranch} 的本地提交会永久丢失，无法恢复。
+      </p>
+      <p>
+        Worktree、本地分支、执行日志与临时产物都会被删除。任务记录、阶段结论和检查点会保留，已推送到远端的分支不受影响。
+      </p>
+    </ConfirmDialog>
   );
 }

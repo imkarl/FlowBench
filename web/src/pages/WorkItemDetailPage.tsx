@@ -38,7 +38,7 @@ import {
 import { useToast } from '../components/ToastProvider';
 import { Disclosure, EmptyState, Skeleton, Tabs } from '../components/ui';
 import { primaryControl, workItemMenu, type PrimaryControl } from '../components/workItemMenu';
-import { WorkspaceCard } from '../components/WorkspaceStatus';
+import { DiscardWorkspaceDialog, WorkspaceCard } from '../components/WorkspaceStatus';
 import { useDecisionActions } from '../hooks/useDecisionActions';
 import { useEventStream } from '../hooks/useEventStream';
 import { useWorkItemActions } from '../hooks/useWorkItemActions';
@@ -174,10 +174,12 @@ function TaskDetail({
     },
     onError: (e: Error) => pushToast('error', '交付失败', e.message),
   });
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const cleanupMut = useMutation({
-    mutationFn: () => api.cleanupWorkItem(item.id, false),
+    mutationFn: (force: boolean) => api.cleanupWorkItem(item.id, force),
     onSuccess: (res) => {
       refresh();
+      setConfirmingDiscard(false);
       pushToast('success', '清理完成', res.summary);
     },
     onError: (e: Error) => pushToast('error', '清理失败', e.message),
@@ -366,12 +368,20 @@ function TaskDetail({
           <WorkspaceCard
             detail={detail}
             isCleaning={cleanupMut.isPending}
-            onCleanup={() => cleanupMut.mutate()}
+            onCleanup={() => cleanupMut.mutate(false)}
+            onDiscard={() => setConfirmingDiscard(true)}
           />
         </aside>
       </div>
 
       <DeleteWorkItemsDialog deletion={actions.deletion} />
+      <DiscardWorkspaceDialog
+        open={confirmingDiscard}
+        defaultBranch={repository?.default_branch || 'main'}
+        pending={cleanupMut.isPending}
+        onConfirm={() => cleanupMut.mutate(true)}
+        onClose={() => setConfirmingDiscard(false)}
+      />
     </div>
   );
 }

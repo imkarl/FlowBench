@@ -235,10 +235,14 @@ describe('WorkItemDetailPage', () => {
     vi.unstubAllGlobals();
   });
 
-  it('triggers manual workspace cleanup and displays post-merge cleanup state in WorkItemDetailPage', async () => {
+  it.each([
+    ['listed', null],
+    ['archived', '2026-12-28T00:30:00Z'],
+  ])('triggers manual workspace cleanup and displays post-merge cleanup state of a %s task in WorkItemDetailPage', async (_, archivedAt) => {
     const user = userEvent.setup();
     let cleaned = false;
     let cleanupCalled = false;
+    resetEventStreamHub();
     const deliveredActions: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -351,6 +355,7 @@ describe('WorkItemDetailPage', () => {
               source_state: 'open',
               source_updated_at: '2026-12-28T00:00:00Z',
               status: 'completed',
+              archived_at: archivedAt,
               current_stage: 'integrate',
               overall_progress: 100,
               status_summary: '已合入本地 main',
@@ -483,6 +488,8 @@ describe('WorkItemDetailPage', () => {
     // The heading plus one per resource
     expect(workspace.getAllByText('未清理')).toHaveLength(4);
     expect(workspace.getByText('flowbench/issue-15-cleanup')).toBeInTheDocument();
+    // Merged work cannot get lost, so there is nothing to discard, archived or not
+    expect(workspace.queryByRole('button', { name: '放弃改动并清理' })).not.toBeInTheDocument();
     await user.click(workspace.getByRole('button', { name: /^清理 Worktree/ }));
 
     await waitFor(() => {
@@ -695,6 +702,115 @@ describe('WorkItemDetailPage', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it.each([
+    ['cancelled', null],
+    ['failed', null],
+    ['delivered', '2026-12-29T09:00:00Z'],
+  ])(
+    'discards unmerged work of a %s task (archived at %s) after confirmation',
+    async (status, archivedAt) => {
+      resetEventStreamHub();
+      const user = userEvent.setup();
+      const cleanupBodies: unknown[] = [];
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/work-items/repo1%2388/cleanup')) {
+            cleanupBodies.push(JSON.parse(String(init?.body)));
+            return json({ work_item_id: 'repo1#88', warnings: [], summary: '已清理 Worktree' });
+          }
+          if (!url.endsWith('/work-items/repo1%2388')) return json({});
+          const state = cleanupBodies.length > 0 ? 'cleaned' : 'present';
+          return json({
+            work_item: {
+              id: 'repo1#88',
+              source_kind: 'problem',
+              repo_id: 'repo1',
+              external_number: 88,
+              title: '不再处理的任务',
+              body: 'Body',
+              author: 'local',
+              assignees: [],
+              labels: [],
+              html_url: '',
+              source_state: 'open',
+              source_updated_at: '2026-12-29T00:00:00Z',
+              status,
+              archived_at: archivedAt,
+              overall_progress: 60,
+              status_summary: '',
+              open_blocker_count: 0,
+              workspace: { worktree: state, branch: state, files: state },
+              fix_loop_count: 0,
+              total_input_tokens: 0,
+              total_output_tokens: 0,
+              total_cost_usd: 0,
+              created_at: '2026-12-29T00:00:00Z',
+              updated_at: '2026-12-29T00:00:00Z',
+            },
+            repository: null,
+            stage_runs: [],
+            blockers: [],
+            checkpoints: [],
+            integration: null,
+          });
+        }),
+      );
+      vi.stubGlobal(
+        'EventSource',
+        class {
+          addEventListener() {}
+          close() {}
+        },
+      );
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={['/work-items/repo1%2388']}>
+              <Routes>
+                <Route path="/work-items/:id" element={<WorkItemDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+
+      const workspace = within(await screen.findByRole('region', { name: '工作区' }));
+      const discard = () => workspace.queryByRole('button', { name: '放弃改动并清理' });
+      // The ordinary cleanup would be refused, so it is not offered beside it
+      expect(workspace.queryByRole('button', { name: /^清理 Worktree/ })).not.toBeInTheDocument();
+      expect(workspace.queryByText(/后才能清理/)).not.toBeInTheDocument();
+
+      // Backing out leaves everything alone
+      await user.click(discard()!);
+      let dialog = within(screen.getByRole('dialog', { name: '放弃改动并清理？' }));
+      expect(dialog.getByText(/未合入 main 的本地提交会永久丢失/)).toBeInTheDocument();
+      await user.click(dialog.getByRole('button', { name: '取消' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(cleanupBodies).toEqual([]);
+
+      await user.click(discard()!);
+      dialog = within(screen.getByRole('dialog', { name: '放弃改动并清理？' }));
+      await user.click(dialog.getByRole('button', { name: '放弃并清理' }));
+      await waitFor(() => expect(cleanupBodies).toEqual([{ force: true }]));
+
+      // Nothing left to clean, so neither button is offered
+      await waitFor(() => expect(discard()).not.toBeInTheDocument());
+      expect(workspace.queryByRole('button', { name: /^清理 Worktree/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+      vi.unstubAllGlobals();
+    },
+  );
 
   it('opens overview images in a fixed-size preview modal with switching and zoom controls', async () => {
     resetEventStreamHub();

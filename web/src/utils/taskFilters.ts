@@ -1,7 +1,20 @@
-import { isProblemWorkItem, isSheetWorkItem, type StageKind, type WorkItem } from '../types';
-import { ACTIVE_STATUSES, resolveStages, STAGES, type ActiveStatus } from './workItem';
+import {
+  isProblemWorkItem,
+  isSheetWorkItem,
+  type StageKind,
+  type WorkItem,
+  type WorkItemStatus,
+} from '../types';
+import {
+  ACTIVE_STATUSES,
+  ATTENTION_STATUSES,
+  DONE_STATUSES,
+  resolveStages,
+  STAGES,
+} from './workItem';
+import { hasUncleanedWorkspace } from './workspace';
 
-/** Filters and sorting of the 进行中 tab. All of it lives in the URL, so every value is a string. */
+/** Filters and sorting of the task lists. All of it lives in the URL, so every value is a string. */
 
 export type TaskSource = 'issue' | 'problem' | 'sheet';
 /** Last stage that is done; `none` while the first one is still ahead or running. */
@@ -40,33 +53,112 @@ export const TASK_SORTS: Array<{ id: TaskSortKey; label: string; defaultOrder: S
   { id: 'title', label: '按问题标题', defaultOrder: 'asc' },
 ];
 
+/** URL parameters that hold a filter. */
+export const FILTER_PARAMS = ['status', 'source', 'repo', 'stage', 'workspace', 'date'] as const;
+type FilterParam = (typeof FILTER_PARAMS)[number];
+
+/** The only value of the `workspace` parameter. */
+export const UNCLEANED = 'uncleaned';
+
+/** What one task list offers. */
+export interface TaskListConfig {
+  label: string;
+  statuses: readonly WorkItemStatus[];
+  /**
+   * `counted-select` adds the number of tasks to every status, for lists where it rarely changes.
+   * `chips` are on their own, and left out while all tasks have the same status.
+   */
+  statusControl: 'select' | 'counted-select' | 'chips';
+  /** Filters besides the status. */
+  filters: ReadonlyArray<Exclude<FilterParam, 'status'>>;
+  sorts: readonly TaskSortKey[];
+}
+
+export const TASK_LISTS = {
+  // Short and meant to be emptied: the statuses only separate the kinds of work to do.
+  attention: {
+    label: '待处理',
+    statuses: ATTENTION_STATUSES,
+    statusControl: 'chips',
+    filters: [],
+    sorts: [],
+  },
+  active: {
+    label: '进行中',
+    statuses: ACTIVE_STATUSES,
+    statusControl: 'select',
+    filters: ['source', 'repo', 'stage', 'date'],
+    sorts: ['created', 'updated', 'status', 'stage', 'title'],
+  },
+  done: {
+    label: '已结束',
+    statuses: DONE_STATUSES,
+    statusControl: 'counted-select',
+    filters: ['source', 'repo', 'workspace', 'date'],
+    sorts: ['created', 'updated', 'title'],
+  },
+  archived: {
+    label: '已归档',
+    // Only these can be archived, see `canArchiveWorkItem`.
+    statuses: ['completed', 'delivered'],
+    statusControl: 'counted-select',
+    filters: ['source', 'repo', 'date'],
+    sorts: ['created', 'updated', 'title'],
+  },
+} as const satisfies Record<string, TaskListConfig>;
+
+/** `null` for the lists without filters and sorting. */
+export function taskListConfig(view: string): TaskListConfig | null {
+  return Object.hasOwn(TASK_LISTS, view) ? TASK_LISTS[view as keyof typeof TASK_LISTS] : null;
+}
+
 /** Inclusive local dates as `YYYY-MM-DD`; an empty bound is open. */
 export interface DateRange {
   from: string;
   to: string;
 }
 
-export interface ActiveTaskFilters {
-  status: ActiveStatus | null;
+export interface TaskFilters {
+  status: WorkItemStatus | null;
   source: TaskSource | null;
+  /** Repository id. */
+  repo: string | null;
   stage: CompletedStage | null;
+  /** Only tasks whose workspace still has something to clean up. */
+  uncleaned: boolean;
   date: DatePreset | DateRange | null;
 }
 
-export interface ActiveTaskSort {
+export interface TaskSort {
   key: TaskSortKey;
   order: SortOrder;
 }
 
-/** URL parameters that hold a filter; `status` is shared with the 已结束 tab. */
-export const FILTER_PARAMS = ['status', 'source', 'stage', 'date'] as const;
+const NO_FILTERS: TaskFilters = {
+  status: null,
+  source: null,
+  repo: null,
+  stage: null,
+  uncleaned: false,
+  date: null,
+};
 
-export function parseActiveFilters(params: URLSearchParams): ActiveTaskFilters {
-  const [status, source, stage, date] = FILTER_PARAMS.map((key) => params.get(key));
+/** Values the list does not offer are ignored, so no filter applies without being visible. */
+export function parseTaskFilters(
+  params: URLSearchParams,
+  list: TaskListConfig | null,
+  repoIds: readonly string[] = [],
+): TaskFilters {
+  if (!list) return NO_FILTERS;
+  const [source, repo, stage, workspace, date] = (
+    ['source', 'repo', 'stage', 'workspace', 'date'] as const
+  ).map((key) => (list.filters.includes(key) ? params.get(key) : null));
   return {
-    status: ACTIVE_STATUSES.find((id) => id === status) ?? null,
+    status: list.statuses.find((id) => id === params.get('status')) ?? null,
     source: TASK_SOURCES.find(({ id }) => id === source)?.id ?? null,
+    repo: repoIds.find((id) => id === repo) ?? null,
     stage: COMPLETED_STAGES.find(({ id }) => id === stage)?.id ?? null,
+    uncleaned: workspace === UNCLEANED,
     date: DATE_PRESETS.find(({ id }) => id === date)?.id ?? parseDateRange(date),
   };
 }
@@ -82,18 +174,22 @@ export function formatDateRange({ from, to }: DateRange): string {
   return `${from}..${to}`;
 }
 
-/** `null` keeps the order of the server: running tasks first, then the latest updates. */
-export function parseActiveSort(params: URLSearchParams): ActiveTaskSort | null {
+/** `null` keeps the order of the server, also when the list does not offer the sorting. */
+export function parseTaskSort(
+  params: URLSearchParams,
+  list: TaskListConfig | null,
+): TaskSort | null {
   const sort = TASK_SORTS.find(({ id }) => id === params.get('sort'));
-  if (!sort) return null;
+  if (!sort || !list?.sorts.includes(sort.id)) return null;
   const order = params.get('order');
   return { key: sort.id, order: order === 'asc' || order === 'desc' ? order : sort.defaultOrder };
 }
 
-export function hasActiveFilters({ status, source, stage, date }: ActiveTaskFilters): boolean {
+export function hasFilters(filters: TaskFilters): boolean {
+  const { status, source, repo, stage, uncleaned, date } = filters;
   // A custom range without any date yet restricts nothing.
   const byDate = typeof date === 'string' || Boolean(date?.from || date?.to);
-  return Boolean(status || source || stage) || byDate;
+  return Boolean(status || source || repo || stage) || uncleaned || byDate;
 }
 
 /** Follows the labels of the source badge. */
@@ -127,16 +223,18 @@ function dateBounds(date: DatePreset | DateRange, now: Date): [number, number] {
   return [start.getTime(), Infinity];
 }
 
-export function filterActiveTasks(
+export function filterTasks(
   items: WorkItem[],
-  { status, source, stage, date }: ActiveTaskFilters,
+  { status, source, repo, stage, uncleaned, date }: TaskFilters,
   now = new Date(),
 ): WorkItem[] {
   const [start, end] = date ? dateBounds(date, now) : [-Infinity, Infinity];
   return items.filter((item) => {
     if (status && item.status !== status) return false;
     if (source && taskSource(item) !== source) return false;
+    if (repo && item.repo_id !== repo) return false;
     if (stage && completedStage(item) !== stage) return false;
+    if (uncleaned && !hasUncleanedWorkspace(item)) return false;
     if (!date) return true;
     const created = Date.parse(item.created_at);
     return created >= start && created < end;
@@ -162,7 +260,7 @@ function stageRank(item: WorkItem): number {
   return COMPLETED_STAGES.findIndex(({ id }) => id === stage);
 }
 
-export function sortActiveTasks(items: WorkItem[], sort: ActiveTaskSort | null): WorkItem[] {
+export function sortTasks(items: WorkItem[], sort: TaskSort | null): WorkItem[] {
   if (!sort) return items;
   const direction = sort.order === 'asc' ? 1 : -1;
   // Ties go by newest first, not by the server order, which changes with every progress update.

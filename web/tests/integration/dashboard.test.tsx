@@ -1188,23 +1188,14 @@ describe('DashboardPage', () => {
     expect(screen.queryByText('已交付 PR 任务')).not.toBeInTheDocument();
     expect(screen.queryByText('编码中任务')).not.toBeInTheDocument();
 
-    const filterGroup = screen.getByRole('group', { name: '已结束状态筛选' });
-    expect(within(filterGroup).getByRole('button', { name: '全部 14' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-    expect(within(filterGroup).getByRole('button', { name: '已完成 11' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-    expect(within(filterGroup).getByRole('button', { name: '已交付 1' })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-    expect(within(filterGroup).getByRole('button', { name: '已取消 2' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    const statusSelect = screen.getByLabelText('任务状态');
+    expect(statusSelect).toHaveValue('cancelled');
+    expect(within(statusSelect).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      '全部状态',
+      '已完成 11',
+      '已交付 1',
+      '已取消 2',
+    ]);
 
     // 2. Search combines with the active status filter and offers reset actions when empty
     const searchInput = screen.getByLabelText('筛选任务');
@@ -1212,14 +1203,11 @@ describe('DashboardPage', () => {
     expect(screen.getByText('没有匹配“PR”的已取消任务')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '查看全部已结束' }));
     expect(screen.getByText('已交付 PR 任务')).toBeInTheDocument();
-    expect(within(filterGroup).getByRole('button', { name: '全部 14' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    expect(statusSelect).toHaveValue('');
     await user.click(screen.getByRole('button', { name: '清除搜索' }));
 
     // 3. Switch to 已完成, paginate to page 2 (10 per page), then switching status resets to page 1
-    await user.click(within(filterGroup).getByRole('button', { name: '已完成 11' }));
+    await user.selectOptions(statusSelect, 'completed');
     expect(screen.getByText('已完成任务 1')).toBeInTheDocument();
     expect(screen.queryByText('已取消任务 A')).not.toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText('每页条数'), '10');
@@ -1230,7 +1218,7 @@ describe('DashboardPage', () => {
     // Selecting an item then switching status filter clears selection and resets page to 1
     await user.click(screen.getByLabelText('选择任务 #20 已完成任务 11'));
     expect(screen.getByRole('toolbar', { name: '批量操作' })).toBeInTheDocument();
-    await user.click(within(filterGroup).getByRole('button', { name: '已取消 2' }));
+    await user.selectOptions(statusSelect, 'cancelled');
     expect(screen.queryByRole('toolbar', { name: '批量操作' })).not.toBeInTheDocument();
     expect(screen.getByText('已取消任务 A')).toBeInTheDocument();
     expect(screen.getByText('已取消任务 B')).toBeInTheDocument();
@@ -1244,30 +1232,23 @@ describe('DashboardPage', () => {
       expect(batchDeletedIds).toEqual(['repo1#40', 'repo1#41']);
     });
     expect(await screen.findByText('没有已取消的任务')).toBeInTheDocument();
-    expect(within(filterGroup).getByRole('button', { name: '已取消' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    expect(statusSelect).toHaveValue('cancelled');
 
     // 5. Clicking 查看全部已结束 recovers all remaining ended items
     await user.click(screen.getByRole('button', { name: '查看全部已结束' }));
     expect(screen.getByText('已完成任务 1')).toBeInTheDocument();
 
-    // 6. Leaving 已结束 tab hides the status filter and resets it on return
-    await user.click(within(filterGroup).getByRole('button', { name: '已交付 1' }));
+    // 6. Leaving 已结束 tab resets the status filter
+    await user.selectOptions(statusSelect, 'delivered');
     expect(screen.getByText('已交付 PR 任务')).toBeInTheDocument();
     expect(screen.queryByText('已完成任务 1')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: '进行中 1' }));
-    expect(screen.queryByRole('group', { name: '已结束状态筛选' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('任务状态')).toHaveValue('');
     expect(screen.getByText('编码中任务')).toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: '已结束 12' }));
-    const reopenedFilterGroup = screen.getByRole('group', { name: '已结束状态筛选' });
-    expect(within(reopenedFilterGroup).getByRole('button', { name: '全部 12' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    expect(screen.getByLabelText('任务状态')).toHaveValue('');
     expect(screen.getByText('已完成任务 1')).toBeInTheDocument();
 
     vi.unstubAllGlobals();

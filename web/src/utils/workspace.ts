@@ -14,6 +14,14 @@ export function isLeftover(item: Workspaced): boolean {
   return item.status === 'completed' || item.status === 'cancelled';
 }
 
+/** Something is left to clean up; a lost worktree counts, because its record is still there. */
+export function hasUncleanedWorkspace({ workspace }: Pick<WorkItem, 'workspace'>): boolean {
+  return WORKSPACE_RESOURCES.some(({ key }) => {
+    const state = workspace?.[key];
+    return state === 'present' || state === 'missing';
+  });
+}
+
 /** What is there is "kept" while the task may need it, and "not cleaned" once it is delivered. */
 function presentLabel(item: Workspaced): string {
   return isLeftover(item) || item.status === 'delivered' ? '未清理' : '保留中';

@@ -15,10 +15,8 @@ import {
   Table2,
   TriangleAlert,
   X,
-  type LucideIcon,
 } from 'lucide-react';
 import { api } from '../api';
-import { ActiveTaskControls } from '../components/ActiveTaskControls';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DecisionDialog } from '../components/DecisionDialog';
 import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
@@ -27,34 +25,32 @@ import { useNewTask } from '../components/newTaskContext';
 import { Pagination } from '../components/Pagination';
 import { AgentCooldownBanner } from '../components/pipeline/AgentCooldownBanner';
 import { SearchInput } from '../components/SearchInput';
+import { TaskListControls } from '../components/TaskListControls';
 import { TaskRow } from '../components/TaskRow';
 import { useToast } from '../components/ToastProvider';
 import { EmptyState, Skeleton, Tabs } from '../components/ui';
 import { useWorkItemActions } from '../hooks/useWorkItemActions';
 import { canArchiveWorkItem, formatWorkItemRef, type WorkItem } from '../types';
+import { DEFAULT_PAGE_SIZE, parsePage, parsePageSize } from '../utils/pagination';
 import {
   FILTER_PARAMS,
-  filterActiveTasks,
-  hasActiveFilters,
-  parseActiveFilters,
-  parseActiveSort,
-  sortActiveTasks,
-} from '../utils/activeTasks';
-import { DEFAULT_PAGE_SIZE, parsePage, parsePageSize } from '../utils/pagination';
+  filterTasks,
+  hasFilters,
+  parseTaskFilters,
+  parseTaskSort,
+  sortTasks,
+  taskListConfig,
+} from '../utils/taskFilters';
 import {
   canCancel,
   canPause,
-  DONE_STATUSES,
   groupOf,
-  isDoneStatus,
   STATUS_META,
   WORK_ITEM_GROUPS,
-  type DoneStatus,
   type WorkItemGroup,
 } from '../utils/workItem';
 
 type View = 'all' | WorkItemGroup | 'archived';
-type DoneStatusFilter = 'all' | DoneStatus;
 type SchedulerConfirmAction = 'pause' | 'resume' | 'cancel';
 
 const GROUP_RANK = new Map(WORK_ITEM_GROUPS.map((group, i) => [group.id, i] as const));
@@ -62,10 +58,6 @@ const GROUP_RANK = new Map(WORK_ITEM_GROUPS.map((group, i) => [group.id, i] as c
 function parseView(raw: string | null): View {
   if (raw === 'archived') return raw;
   return WORK_ITEM_GROUPS.find((group) => group.id === raw)?.id ?? 'all';
-}
-
-function parseDoneStatus(raw: string | null): DoneStatusFilter {
-  return DONE_STATUSES.find((status) => status === raw) ?? 'all';
 }
 
 export function DashboardPage() {
@@ -76,11 +68,7 @@ export function DashboardPage() {
   // View, filters, sorting, search and page live in the URL, so returning from a task restores the same list.
   const [params, setParams] = useSearchParams();
   const view = parseView(params.get('view'));
-  const doneStatus: DoneStatusFilter =
-    view === 'done' ? parseDoneStatus(params.get('status')) : 'all';
-  const activeFilters = useMemo(() => parseActiveFilters(params), [params]);
-  const activeSort = useMemo(() => parseActiveSort(params), [params]);
-  const filtered = view === 'active' && hasActiveFilters(activeFilters);
+  const list = taskListConfig(view);
   const search = params.get('q') ?? '';
   /** An empty value removes the parameter. */
   const updateParams = (changes: Record<string, string>) =>
@@ -126,6 +114,28 @@ export function DashboardPage() {
       new Map((reposResp?.repositories ?? []).map((r) => [r.id, `${r.owner}/${r.name}`] as const)),
     [reposResp],
   );
+  /** With a single repository there is nothing to choose. */
+  const repoOptions = useMemo(
+    () =>
+      repoNames.size > 1 ? Array.from(repoNames, ([id, label]) => ({ id, label })) : [],
+    [repoNames],
+  );
+  const filters = useMemo(
+    () =>
+      parseTaskFilters(
+        params,
+        list,
+        repoOptions.map(({ id }) => id),
+      ),
+    [params, list, repoOptions],
+  );
+  const sort = useMemo(() => parseTaskSort(params, list), [params, list]);
+  const filtered = hasFilters(filters);
+  /** Set while a status with a list of its own is the only filter, which then has its own wording. */
+  const onlyStatus =
+    list && list.statusControl !== 'select' && !hasFilters({ ...filters, status: null })
+      ? filters.status
+      : null;
   const openItems = useMemo(
     () => (active.data?.work_items ?? []).filter((item) => !item.archived_at),
     [active.data],
@@ -142,35 +152,16 @@ export function DashboardPage() {
     return byGroup;
   }, [openItems]);
 
-  const doneStatusCounts = useMemo(() => {
-    const byStatus: Record<DoneStatus, number> = { completed: 0, delivered: 0, cancelled: 0 };
-    for (const item of openItems) {
-      if (isDoneStatus(item.status)) byStatus[item.status] += 1;
-    }
-    return byStatus;
-  }, [openItems]);
-
   const query = view === 'archived' ? archived : active;
-  const listed = useMemo(() => {
+  /** All tasks of the view, before filters and search. */
+  const viewItems = useMemo(() => {
+    if (view === 'archived') return archived.data?.work_items ?? [];
+    if (view !== 'all') return openItems.filter((item) => groupOf(item.status) === view);
     const rank = (item: WorkItem) => GROUP_RANK.get(groupOf(item.status)) ?? 0;
-    const source =
-      view === 'archived'
-        ? (archived.data?.work_items ?? [])
-        : view === 'all'
-          ? [...openItems].sort((a, b) => rank(a) - rank(b))
-          : view === 'active'
-            ? sortActiveTasks(
-                filterActiveTasks(
-                  openItems.filter((item) => groupOf(item.status) === 'active'),
-                  activeFilters,
-                ),
-                activeSort,
-              )
-            : openItems.filter(
-                (item) =>
-                  groupOf(item.status) === view &&
-                  (view !== 'done' || doneStatus === 'all' || item.status === doneStatus),
-              );
+    return [...openItems].sort((a, b) => rank(a) - rank(b));
+  }, [view, archived.data, openItems]);
+  const listed = useMemo(() => {
+    const source = sortTasks(filterTasks(viewItems, filters), sort);
     const q = search.trim().toLowerCase();
     if (!q) return source;
     return source.filter((item) =>
@@ -187,16 +178,7 @@ export function DashboardPage() {
         .toLowerCase()
         .includes(q),
     );
-  }, [
-    view,
-    doneStatus,
-    activeFilters,
-    activeSort,
-    archived.data,
-    openItems,
-    search,
-    repoNames,
-  ]);
+  }, [viewItems, filters, sort, search, repoNames]);
 
   const pageSize = parsePageSize(params.get('size'));
   const page = parsePage(params.get('page'), Math.max(1, Math.ceil(listed.length / pageSize)));
@@ -279,15 +261,13 @@ export function DashboardPage() {
     applyFilters(Object.fromEntries(FILTER_PARAMS.map((key) => [key, ''])));
 
   const renderEmpty = () => {
+    // Clearing every filter also clears a lone status; only the wording differs.
+    const clearLabel = onlyStatus ? `查看全部${list?.label}` : '清除筛选';
     if (search.trim()) {
       return (
         <EmptyState
           icon={Search}
-          title={
-            doneStatus !== 'all'
-              ? `没有匹配“${search.trim()}”的${STATUS_META[doneStatus].label}任务`
-              : `没有匹配“${search.trim()}”的任务`
-          }
+          title={`没有匹配“${search.trim()}”的${onlyStatus ? STATUS_META[onlyStatus].label : ''}任务`}
           action={
             <>
               <button
@@ -297,24 +277,27 @@ export function DashboardPage() {
               >
                 清除搜索
               </button>
-              {doneStatus !== 'all' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearSelection();
-                    setParam('status', '');
-                  }}
-                  className="fb-btn-ghost"
-                >
-                  查看全部已结束
-                </button>
-              )}
               {filtered && (
                 <button type="button" onClick={clearFilters} className="fb-btn-ghost">
-                  清除筛选
+                  {clearLabel}
                 </button>
               )}
             </>
+          }
+        />
+      );
+    }
+    if (filtered && viewItems.length > 0) {
+      return (
+        <EmptyState
+          icon={onlyStatus ? STATUS_META[onlyStatus].icon : ListFilter}
+          title={
+            onlyStatus ? `没有${STATUS_META[onlyStatus].label}的任务` : '没有符合筛选条件的任务'
+          }
+          action={
+            <button type="button" onClick={clearFilters} className="fb-btn-secondary">
+              {clearLabel}
+            </button>
           }
         />
       );
@@ -324,42 +307,6 @@ export function DashboardPage() {
         <EmptyState icon={Archive} title="还没有归档任务">
           已完成或已交付的任务可以归档，不再占用任务列表。
         </EmptyState>
-      );
-    }
-    if (view === 'done' && doneStatus !== 'all') {
-      const meta = STATUS_META[doneStatus];
-      return (
-        <EmptyState
-          icon={meta.icon}
-          title={`没有${meta.label}的任务`}
-          action={
-            counts.done > 0 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  clearSelection();
-                  setParam('status', '');
-                }}
-                className="fb-btn-secondary"
-              >
-                查看全部已结束
-              </button>
-            ) : undefined
-          }
-        />
-      );
-    }
-    if (filtered && counts.active > 0) {
-      return (
-        <EmptyState
-          icon={ListFilter}
-          title="没有符合筛选条件的任务"
-          action={
-            <button type="button" onClick={clearFilters} className="fb-btn-secondary">
-              清除筛选
-            </button>
-          }
-        />
       );
     }
     if (view !== 'all') {
@@ -475,75 +422,19 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {view === 'active' && (
-        <ActiveTaskControls
-          filters={activeFilters}
-          sort={activeSort}
+      {list && (
+        <TaskListControls
+          key={view}
+          list={list}
+          items={viewItems}
           shown={listed.length}
-          total={counts.active}
+          repos={repoOptions}
+          filters={filters}
+          sort={sort}
           onFilter={applyFilters}
           onClearFilters={clearFilters}
           onSort={updateParams}
         />
-      )}
-
-      {view === 'done' && (
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-faint">状态</span>
-          <div
-            role="group"
-            aria-label="已结束状态筛选"
-            className="flex flex-wrap items-center gap-1.5"
-          >
-            {(
-              [
-                { id: 'all', label: '全部', count: counts.done },
-                ...DONE_STATUSES.map((status) => ({
-                  id: status,
-                  label: STATUS_META[status].label,
-                  count: doneStatusCounts[status],
-                  icon: STATUS_META[status].icon,
-                })),
-              ] as Array<{
-                id: DoneStatusFilter;
-                label: string;
-                count: number;
-                icon?: LucideIcon;
-              }>
-            ).map((option) => {
-              const isSelected = option.id === doneStatus;
-              const Icon = option.icon;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => {
-                    if (option.id === doneStatus) return;
-                    clearSelection();
-                    setParam('status', option.id === 'all' ? '' : option.id);
-                  }}
-                  className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors ${
-                    isSelected
-                      ? 'border-line-strong bg-raised text-fg'
-                      : 'border-line text-muted hover:border-line-strong hover:text-fg'
-                  }`}
-                >
-                  {Icon && (
-                    <Icon
-                      aria-hidden
-                      className={`h-3.5 w-3.5 ${isSelected ? 'text-fg' : 'text-faint'}`}
-                    />
-                  )}
-                  {option.label}
-                  {option.count > 0 && (
-                    <span className="tabular-nums text-faint">{option.count}</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
       )}
 
       {schedulerPaused && (

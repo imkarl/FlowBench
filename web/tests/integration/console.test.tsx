@@ -127,7 +127,7 @@ function renderConsole(path: string, onMutate: (call: Call) => unknown = () => (
       close() {}
     },
   );
-  render(
+  const { unmount } = render(
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
     >
@@ -142,7 +142,7 @@ function renderConsole(path: string, onMutate: (call: Call) => unknown = () => (
       </ToastProvider>
     </QueryClientProvider>,
   );
-  return { calls, user: userEvent.setup() };
+  return { calls, unmount, user: userEvent.setup() };
 }
 
 afterEach(() => {
@@ -745,7 +745,7 @@ describe('active task filters and sorting', () => {
     RESPONSES['/work-items'] = HOME;
   });
 
-  it('appears in the 进行中 tab only and combines its filters', async () => {
+  it('is absent from the 全部 tab and combines its filters', async () => {
     const { user } = renderActive('/');
     await screen.findByText('编码任务');
     expect(screen.queryByLabelText('任务状态')).not.toBeInTheDocument();
@@ -806,6 +806,185 @@ describe('active task filters and sorting', () => {
     await user.selectOptions(screen.getByLabelText('排序方式'), '默认排序');
     expect(screen.queryByRole('button', { name: '降序' })).not.toBeInTheDocument();
     expect(titles()).toEqual(['编码任务', '验证任务']);
+  });
+});
+
+describe('filters and sorting of finished and archived tasks', () => {
+  const HOME = RESPONSES['/work-items'];
+  const ARCHIVED = RESPONSES['/work-items?archived=only'];
+  const REPOS = RESPONSES['/repos'];
+  const titles = () =>
+    screen.getAllByTestId(/^task-row-/).map((row) => within(row).getAllByRole('link')[0].textContent);
+  const make = (n: number, fields: Partial<WorkItem>) => ({
+    ...ITEM,
+    id: `r1#${n}`,
+    external_number: n,
+    created_at: new Date(2026, 11, n, 12).toISOString(),
+    ...fields,
+  });
+  const SHEET = { source_kind: 'problem', html_url: 'https://feishu.cn/sheets/x' };
+
+  afterEach(() => {
+    RESPONSES['/work-items'] = HOME;
+    RESPONSES['/work-items?archived=only'] = ARCHIVED;
+    RESPONSES['/repos'] = REPOS;
+  });
+
+  it('combines status, source and date in the 已结束 tab', async () => {
+    RESPONSES['/work-items'] = {
+      work_items: [
+        make(1, { title: '表格旧任务', status: 'completed', ...SHEET }),
+        make(2, { title: '表格新任务', status: 'completed', ...SHEET }),
+        make(3, { title: '表格取消任务', status: 'cancelled', ...SHEET }),
+        make(4, { title: 'Issue 任务', status: 'completed' }),
+        make(5, { title: '编码任务' }),
+      ],
+      archived_count: 0,
+      scheduler_paused: false,
+    };
+    // 按完成阶段 is kept from the 进行中 tab but means nothing here.
+    const { user } = renderConsole('/?view=done&sort=stage');
+    await screen.findByText('Issue 任务');
+    expect(screen.getByLabelText('排序方式')).toHaveValue('');
+    expect(screen.queryByLabelText('完成阶段')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('任务仓库')).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('任务来源'), '飞书表格');
+    expect(titles()).toEqual(['表格旧任务', '表格新任务', '表格取消任务']);
+    expect(screen.getByText('3 / 4 项')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('任务状态'), '已完成 3');
+    await user.selectOptions(screen.getByLabelText('排序方式'), '按添加时间');
+    expect(titles()).toEqual(['表格新任务', '表格旧任务']);
+
+    await user.selectOptions(screen.getByLabelText('添加日期'), '自定义日期');
+    fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-12-03' } });
+    expect(screen.getByText('没有符合筛选条件的任务')).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: '清除筛选' })[0]);
+    expect(titles()).toHaveLength(4);
+    expect(screen.getByLabelText('任务状态')).toHaveValue('');
+  });
+
+  it('filters archived tasks and keeps the order of the server by default', async () => {
+    RESPONSES['/work-items?archived=only'] = {
+      work_items: [
+        make(1, { title: '归档 B', status: 'completed', archived_at: '2026-12-30T00:00:00Z' }),
+        make(2, {
+          title: '归档 A',
+          status: 'completed',
+          archived_at: '2026-12-29T00:00:00Z',
+          ...SHEET,
+        }),
+      ],
+      archived_count: 2,
+      scheduler_paused: false,
+    };
+    const { user } = renderConsole('/?view=archived');
+    await screen.findByText('归档 A');
+    expect(titles()).toEqual(['归档 B', '归档 A']);
+    expect(screen.queryByRole('option', { name: '已取消' })).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('排序方式'), '按问题标题');
+    expect(titles()).toEqual(['归档 A', '归档 B']);
+
+    await user.selectOptions(screen.getByLabelText('任务状态'), '已交付');
+    expect(screen.getByText('没有已交付的任务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '查看全部已归档' }));
+    await user.selectOptions(screen.getByLabelText('任务来源'), 'GitHub Issue');
+    expect(titles()).toEqual(['归档 B']);
+  });
+
+  it('separates the kinds of work in the 待处理 tab once there are several', async () => {
+    const serve = (items: WorkItem[]) => {
+      RESPONSES['/work-items'] = { work_items: items, archived_count: 0, scheduler_paused: false };
+    };
+    const decision = make(1, { title: '决策任务', status: 'paused_for_decision' });
+    const failed = make(2, { title: '失败任务', status: 'failed' });
+    serve([decision]);
+    const { unmount } = renderConsole('/?view=attention');
+    await screen.findByText('决策任务');
+    expect(screen.queryByRole('group', { name: '待处理状态筛选' })).not.toBeInTheDocument();
+    unmount();
+
+    serve([decision, failed]);
+    const { user } = renderConsole('/?view=attention');
+    await user.click(await screen.findByRole('button', { name: '失败 1' }));
+    expect(titles()).toEqual(['失败任务']);
+    expect(screen.queryByLabelText('任务来源')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('排序方式')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '待审批' }));
+    expect(screen.getByText('没有待审批的任务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '查看全部待处理' }));
+    expect(titles()).toHaveLength(2);
+  });
+
+  it('keeps the way back when the chosen status is the only filter left in 待处理', async () => {
+    RESPONSES['/work-items'] = {
+      work_items: [make(1, { title: '决策任务', status: 'paused_for_decision' })],
+      archived_count: 0,
+      scheduler_paused: false,
+    };
+    const { user } = renderConsole('/?view=attention&status=failed');
+    expect(await screen.findByText('没有失败的任务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '全部 1' }));
+    expect(titles()).toEqual(['决策任务']);
+    expect(screen.queryByRole('group', { name: '待处理状态筛选' })).not.toBeInTheDocument();
+  });
+
+  it('toggles the tasks with an uncleaned workspace in the 已结束 tab', async () => {
+    const workspace = (state: 'present' | 'cleaned') => ({
+      workspace: { worktree: state, branch: state, files: state },
+    });
+    RESPONSES['/work-items'] = {
+      work_items: [
+        make(1, { title: '已清理任务', status: 'completed', ...workspace('cleaned') }),
+        make(2, { title: '占用空间任务', status: 'completed', ...workspace('present') }),
+      ],
+      archived_count: 0,
+      scheduler_paused: false,
+    };
+    const { user } = renderConsole('/?view=done');
+    const toggle = await screen.findByRole('button', { name: '工作区未清理 1' });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(titles()).toEqual(['占用空间任务']);
+    expect(screen.getByText('1 / 2 项')).toBeInTheDocument();
+    await user.click(toggle);
+    expect(titles()).toHaveLength(2);
+  });
+
+  it('leaves the workspace filter out while everything is cleaned up, unless it is on', async () => {
+    const cleaned = { worktree: 'cleaned', branch: 'cleaned', files: 'cleaned' } as const;
+    RESPONSES['/work-items'] = {
+      work_items: [make(1, { title: '已清理任务', status: 'completed', workspace: cleaned })],
+      archived_count: 0,
+      scheduler_paused: false,
+    };
+    const { user } = renderConsole('/?view=done&workspace=uncleaned');
+    expect(await screen.findByText('没有符合筛选条件的任务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '工作区未清理' }));
+    expect(titles()).toEqual(['已清理任务']);
+    expect(screen.queryByRole('button', { name: '工作区未清理' })).not.toBeInTheDocument();
+  });
+
+  it('offers the repositories once there is more than one', async () => {
+    RESPONSES['/repos'] = { repositories: [REPO, { ...REPO, id: 'r2', name: 'console' }] };
+    RESPONSES['/work-items'] = {
+      work_items: [
+        make(1, { title: '网关任务', status: 'completed' }),
+        make(2, { title: '控制台任务', status: 'completed', repo_id: 'r2' }),
+        make(3, { title: '编码任务' }),
+      ],
+      archived_count: 0,
+      scheduler_paused: false,
+    };
+    const { user } = renderConsole('/?view=done');
+    await user.selectOptions(await screen.findByLabelText('任务仓库'), 'acme/console');
+    expect(titles()).toEqual(['控制台任务']);
+
+    await user.click(screen.getByRole('tab', { name: '进行中 1' }));
+    expect(screen.getByLabelText('任务仓库')).toHaveValue('');
+    expect(titles()).toEqual(['编码任务']);
+    await user.click(screen.getByRole('tab', { name: '全部 3' }));
+    expect(screen.queryByLabelText('任务仓库')).not.toBeInTheDocument();
   });
 });
 

@@ -227,6 +227,33 @@ async fn blocker_pauses_issue_while_other_runs_parallel_and_decision_resumes_to_
             .count(),
         2
     );
+
+    // Giving up on Issue #4: its unmerged work is only removed when explicitly forced, and the
+    // task itself stays so that it is not picked up again.
+    orch.cancel_work_item(&wi4.id).await.unwrap();
+    let wt4 = done4.worktree_path.clone().unwrap();
+    let branch4 = done4.branch_name.clone().unwrap();
+    assert!(matches!(
+        orch.cleanup_work_item(&wi4.id, false).await,
+        Err(OrchestratorError::Conflict(_))
+    ));
+    assert!(Path::new(&wt4).exists());
+
+    let discarded4 = orch.cleanup_work_item(&wi4.id, true).await.unwrap();
+    assert!(discarded4.worktree_removed);
+    assert!(discarded4.branch_deleted);
+    assert!(!Path::new(&wt4).exists());
+    let branches4 = Command::new("git")
+        .args(["branch", "--list", &branch4])
+        .current_dir(&local_repo)
+        .output()
+        .await
+        .unwrap();
+    assert!(branches4.status.success() && branches4.stdout.is_empty());
+    let kept4 = store.get_work_item(&wi4.id).unwrap();
+    assert_eq!(kept4.status, WorkItemStatus::Cancelled);
+    assert!(kept4.worktree_path.is_none());
+    assert_eq!(store.list_stage_runs(&wi4.id).unwrap().len(), runs4.len());
 }
 
 #[tokio::test]

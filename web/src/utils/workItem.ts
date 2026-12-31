@@ -54,12 +54,18 @@ export const WORK_ITEM_GROUPS: Array<{ id: WorkItemGroup; label: string }> = [
   { id: 'done', label: '已结束' },
 ];
 
-export const DONE_STATUSES = ['completed', 'delivered', 'cancelled'] as const;
-export type DoneStatus = (typeof DONE_STATUSES)[number];
+/** Statuses of the `attention` group. */
+export const ATTENTION_STATUSES = [
+  'paused_for_decision',
+  'awaiting_approval',
+  'failed',
+] as const satisfies readonly WorkItemStatus[];
 
-export function isDoneStatus(status: WorkItemStatus): status is DoneStatus {
-  return (DONE_STATUSES as readonly WorkItemStatus[]).includes(status);
-}
+export const DONE_STATUSES = [
+  'completed',
+  'delivered',
+  'cancelled',
+] as const satisfies readonly WorkItemStatus[];
 
 const RUNNING: WorkItemStatus[] = [
   'preparing',
@@ -81,7 +87,6 @@ export const ACTIVE_STATUSES = [
   'integrating',
   'waiting_quota',
 ] as const satisfies readonly WorkItemStatus[];
-export type ActiveStatus = (typeof ACTIVE_STATUSES)[number];
 
 export function groupOf(status: WorkItemStatus): WorkItemGroup {
   switch (status) {
