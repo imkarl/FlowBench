@@ -19,6 +19,8 @@ interface TaskRowProps {
   selecting: boolean;
   onToggleSelect: () => void;
   onDecide: () => void;
+  onHandOver: () => void;
+  onReply: () => void;
   actions: WorkItemActions;
 }
 
@@ -26,6 +28,8 @@ const CONTROL_LABEL: Record<PrimaryControl, string> = {
   pause: '暂停',
   resume: '恢复',
   retry: '重试',
+  reply: '填写答复',
+  handover: '转交',
   archive: '归档',
   unarchive: '取消归档',
 };
@@ -35,7 +39,9 @@ function PrimaryAction({
   item,
   actions,
   onDecide,
-}: Pick<TaskRowProps, 'item' | 'actions' | 'onDecide'>) {
+  onHandOver,
+  onReply,
+}: Pick<TaskRowProps, 'item' | 'actions' | 'onDecide' | 'onHandOver' | 'onReply'>) {
   const name = `${formatWorkItemRef(item)} ${item.title}`;
   if (item.status === 'paused_for_decision') {
     return (
@@ -65,15 +71,19 @@ function PrimaryAction({
   const run = () => {
     if (control === 'archive') actions.archive([item]);
     else if (control === 'unarchive') actions.unarchive([item]);
+    else if (control === 'handover') onHandOver();
+    else if (control === 'reply') onReply();
     else actions.control(item, control);
   };
+  const opensDialog = control === 'handover' || control === 'reply';
   return (
     <button
       type="button"
       disabled={actions.busy}
+      aria-haspopup={opensDialog ? 'dialog' : undefined}
       aria-label={`${CONTROL_LABEL[control]} ${name}`}
       onClick={run}
-      className={item.status === 'failed' ? 'fb-btn-secondary' : 'fb-btn-ghost'}
+      className={item.status === 'failed' || opensDialog ? 'fb-btn-secondary' : 'fb-btn-ghost'}
     >
       {CONTROL_LABEL[control]}
     </button>
@@ -87,6 +97,8 @@ export function TaskRow({
   selecting,
   onToggleSelect,
   onDecide,
+  onHandOver,
+  onReply,
   actions,
 }: TaskRowProps) {
   const meta = STATUS_META[item.status];
@@ -170,7 +182,13 @@ export function TaskRow({
 
       {/* An open menu must paint above the action cells of the rows below it. */}
       <div className="relative z-10 flex shrink-0 items-center justify-end gap-1 has-[[aria-expanded=true]]:z-30 sm:w-32">
-        <PrimaryAction item={item} actions={actions} onDecide={onDecide} />
+        <PrimaryAction
+          item={item}
+          actions={actions}
+          onDecide={onDecide}
+          onHandOver={onHandOver}
+          onReply={onReply}
+        />
         <Menu
           label={`更多操作 ${ref} ${item.title}`}
           trigger={<Ellipsis className="h-4 w-4" />}

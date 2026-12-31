@@ -144,6 +144,8 @@ curl -sS -G http://127.0.0.1:1024/api/v1/work-items \
 | `awaiting_approval` | 等待审批 | 告知用户，由用户审批 |
 | `paused_by_user`、`waiting_external` | 已手动暂停，或等待外部回复、外部协助 | 告知用户，不要自行恢复 |
 | `delivered`、`completed` | 已交付、已完成 | 结束 |
+| `external_handling` | 需外部处理：问题不属于本仓库，等待用户转交 | 告知用户，由用户转交并确认 |
+| `handed_over` | 用户已确认转交 | 结束 |
 | `failed`、`cancelled` | 失败、已取消 | 结束，并向用户说明 `status_summary` |
 
 任务通常需要较长时间。用户没有要求跟踪进度时，创建成功后返回任务 ID 即可，不要持续轮询。

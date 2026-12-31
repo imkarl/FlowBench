@@ -274,6 +274,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
     }),
+  completeHandover: (id: string) =>
+    request<WorkItem>(`/work-items/${encodeURIComponent(id)}/complete-handover`, {
+      method: 'POST',
+    }),
   pauseWorkItem: (id: string) =>
     request<WorkItem>(`/work-items/${encodeURIComponent(id)}/pause`, { method: 'POST' }),
   resumeWorkItem: (id: string) =>

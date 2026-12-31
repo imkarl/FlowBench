@@ -235,6 +235,111 @@ describe('WorkItemDetailPage', () => {
     vi.unstubAllGlobals();
   });
 
+  it('shows why and to whom a task has to be handed over', async () => {
+    const detail = {
+      work_item: {
+        id: 'repo1#problem-3',
+        source_kind: 'problem',
+        repo_id: 'repo1',
+        external_number: 3,
+        title: '后台发布未区分展示端',
+        body: '正文',
+        author: 'local',
+        assignees: [],
+        labels: [],
+        html_url: '',
+        source_state: 'open',
+        source_updated_at: '2026-12-28T00:00:00Z',
+        status: 'external_handling',
+        current_stage: 'analysis',
+        overall_progress: 20,
+        status_summary: '本仓库无需改动，需由「社区后台团队」处理',
+        open_blocker_count: 0,
+        fix_loop_count: 0,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: 0,
+        created_at: '2026-12-28T00:00:00Z',
+        updated_at: '2026-12-28T00:00:00Z',
+      },
+      repository: null,
+      stage_runs: [
+        {
+          id: 'run-1',
+          work_item_id: 'repo1#problem-3',
+          stage: 'analysis',
+          attempt: 1,
+          agent_kind: 'claude',
+          status: 'succeeded',
+          stage_progress: 100,
+          current_step: '',
+          input_tokens: 0,
+          output_tokens: 0,
+          cost_usd: 0,
+          artifact_dir: '',
+          started_at: '2026-12-28T00:00:00Z',
+          handoff_json: {
+            decision: 'out_of_scope',
+            summary: '问题在社区后台',
+            external_handling: {
+              party: '社区后台团队',
+              request: '发布页增加展示端选择',
+              evidence: '发布页没有展示端选项',
+              done_when: '发布时可以选择展示端',
+            },
+          },
+        },
+      ],
+      blockers: [],
+      checkpoints: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(detail), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+    vi.stubGlobal(
+      'EventSource',
+      class {
+        addEventListener() {}
+        close() {}
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ToastProvider>
+          <MemoryRouter initialEntries={['/work-items/repo1%23problem-3']}>
+            <Routes>
+              <Route path="/work-items/:id" element={<WorkItemDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    const card = within(await screen.findByRole('region', { name: '需外部处理' }));
+    expect(card.getByText('社区后台团队')).toBeInTheDocument();
+    expect(card.getByText('问题在社区后台')).toBeInTheDocument();
+    expect(card.getByText(/发布页增加展示端选择/)).toHaveTextContent('后台发布未区分展示端');
+    // Not finished yet, so it cannot be put away; processing it here after all stays possible.
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '更多操作' }));
+    expect(screen.getByRole('menuitem', { name: '重新处理' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '取消任务' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: '归档' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '转交' }));
+    expect(screen.getByRole('dialog', { name: '转交任务' })).toBeInTheDocument();
+
+    vi.unstubAllGlobals();
+  });
+
   it.each([
     ['listed', null],
     ['archived', '2026-12-28T00:30:00Z'],

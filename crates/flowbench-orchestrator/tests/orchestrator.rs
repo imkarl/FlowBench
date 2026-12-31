@@ -18,7 +18,7 @@ use flowbench_orchestrator::{
     DeliverAction, DeliverRequest, ORPHAN_UPLOAD_GC_HOUR, ORPHAN_UPLOAD_GC_MINUTE, Orchestrator,
     OrchestratorError, next_daily_run_at,
 };
-use flowbench_store::{NewStageRun, Store, StoreError, UpsertIssueInput};
+use flowbench_store::{NewStageRun, NotificationFilter, Store, StoreError, UpsertIssueInput};
 use flowbench_testkit::git::create_temp_git_repo;
 use flowbench_testkit::scripts::{test_pipeline_with_fake_agent, write_fake_agent_script};
 use serde_json::json;
@@ -4015,4 +4015,160 @@ async fn picking_an_option_that_needs_outside_help_waits_unless_told_to_go_on() 
         .unwrap();
     assert_eq!(independent.status, WorkItemStatus::Queued);
     assert_eq!(independent.current_stage.as_deref(), Some("plan"));
+}
+
+#[tokio::test]
+async fn problems_outside_the_repository_wait_for_the_handover_or_ask_when_unsure() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_repo = create_temp_git_repo(dir.path()).await;
+    let fake_agy = dir.path().join("fake_agy_out_of_scope.sh");
+    // #1 says everything that has to be forwarded, #2 leaves out the evidence.
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+PROMPT_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --print) PROMPT_ARG="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+SID="agy-conv-${FLOWBENCH_ISSUE_NUMBER}"
+printf '{"event":"init","conversation_id":"%s","init":{"model":"gemini-4-neon"}}\n' "$SID"
+case "$FLOWBENCH_STAGE" in
+  analysis)
+    EVIDENCE="后台发布页没有展示端选项"
+    [ "$FLOWBENCH_ISSUE_NUMBER" = "2" ] && EVIDENCE=""
+    cat <<EOF
+{"event":"result","result":{"conversation_id":"${SID}","status":"SUCCESS","response":"ok","structured_output":{"decision":"out_of_scope","category":"feature","priority":"p2","confidence":0.95,"summary":"问题在社区后台","root_cause":"本仓库没有后台代码","affected_files":[],"external_handling":{"party":"社区后台团队","request":"发布页增加展示端选择","evidence":"${EVIDENCE}","done_when":"发布时可以选择展示端"},"blockers":[]},"usage":{"input_tokens":10,"output_tokens":10}}}
+EOF
+    ;;
+  plan)
+    grep -q "opt-continue" <<<"$PROMPT_ARG" || { echo "missing decision in Plan prompt" >&2; exit 7; }
+    cat <<EOF
+{"event":"result","result":{"conversation_id":"${SID}","status":"SUCCESS","response":"ok","structured_output":{"plan_summary":"plan","file_changes":[],"test_plan":[],"verification_commands":[],"blockers":[{"id":"from-plan","category":"missing_info","severity":"blocking","title":"规划卡点","context":"c","impact":"i","options":[]}]},"usage":{"input_tokens":10,"output_tokens":10}}}
+EOF
+    ;;
+esac
+"#;
+    fs::write(&fake_agy, script).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = FlowBenchPaths::resolve(Some(&dir.path().join("fb-home")));
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_file).unwrap();
+    store.set_pipeline_config(&test_agy_pipeline(&fake_agy)).unwrap();
+    let repo = store
+        .create_repository(CreateRepositoryRequest {
+            owner: "octocat".to_string(),
+            name: "out-of-scope".to_string(),
+            github_url: None,
+            local_repo_path: local_repo.to_string_lossy().to_string(),
+            default_branch: "main".to_string(),
+            worktree_root: None,
+            issue_filter_query: flowbench_core::DEFAULT_ISSUE_FILTER_QUERY.to_string(),
+            poll_interval_secs: 300,
+            initial_sync_mode: InitialSyncMode::ManualPick,
+            enabled: false,
+            pipeline_override: None,
+            delivery_policy: DeliveryPolicy::default(),
+            commit_conventions: None,
+        })
+        .unwrap();
+    let orch = Orchestrator::new(
+        store.clone(),
+        paths.clone(),
+        GitHubClient::new("http://127.0.0.1:9"),
+    )
+    .with_grace_period(Duration::from_secs(1));
+    orch.start_background_loops().await;
+
+    let issue = |number: i64| UpsertIssueInput {
+        repo_id: repo.id.clone(),
+        external_number: number,
+        title: "后台发布未区分展示端".to_string(),
+        body: "Body".to_string(),
+        author: "qa".to_string(),
+        assignees: vec![],
+        labels: vec![],
+        html_url: format!("https://github.com/octocat/out-of-scope/issues/{number}"),
+        source_state: "open".to_string(),
+        source_updated_at: Utc::now().to_rfc3339(),
+    };
+    let pick = |blocker_id: &str, option: &str| SubmitDecisionsRequest {
+        decisions: vec![BlockerDecisionInput {
+            blocker_id: blocker_id.to_string(),
+            selected_option_id: Some(option.to_string()),
+            custom_instruction: None,
+        }],
+        resume_target_override: None,
+    };
+
+    // Nothing to decide: the task stops after the analysis and the user is told whom to contact.
+    let id = orch.enqueue_issue(issue(1)).await.unwrap().id;
+    let stopped = wait_for_status(&store, &id, WorkItemStatus::ExternalHandling, 30).await;
+    assert!(stopped.status_summary.contains("社区后台团队"), "{}", stopped.status_summary);
+    assert!(store.list_blockers(&id, false).unwrap().is_empty());
+    assert_eq!(store.list_stage_runs(&id).unwrap().len(), 1);
+    let notified = |id: &str| {
+        store
+            .list_notifications(&NotificationFilter {
+                limit: 50,
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .any(|n| n.work_item_id.as_deref() == Some(id) && n.title.contains("需外部处理"))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !notified(&id) {
+        assert!(tokio::time::Instant::now() < deadline, "no notification");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Processing it again means the first conclusion was not accepted, so this time it asks.
+    orch.retry_work_item(&id, None, None).await.unwrap();
+    wait_for_status(&store, &id, WorkItemStatus::PausedForDecision, 30).await;
+    let blocker = store.list_blockers(&id, true).unwrap().remove(0);
+    let stopped = orch
+        .submit_decisions(&id, pick(&blocker.id, "opt-external"))
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, WorkItemStatus::ExternalHandling);
+
+    // It is finished only once the user confirms the handover, and that happens once.
+    let archived = orch.archive_work_items(std::slice::from_ref(&id)).await.unwrap();
+    assert_eq!(archived.skipped_ids, [id.clone()]);
+    let done = orch.complete_handover(&id).await.unwrap();
+    assert_eq!(done.status, WorkItemStatus::HandedOver);
+    assert!(done.status_summary.contains("社区后台团队"), "{}", done.status_summary);
+    assert!(matches!(
+        orch.complete_handover(&id).await,
+        Err(OrchestratorError::Conflict(_))
+    ));
+
+    // Cleaning up an untouched branch must not turn it into a completed fix.
+    let _ = orch.cleanup_work_item(&id, false).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Err(err) = orch.cleanup_work_item(&id, true).await {
+        assert!(tokio::time::Instant::now() < deadline, "{err}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let archived = orch.archive_work_items(std::slice::from_ref(&id)).await.unwrap();
+    assert_eq!(archived.archived_ids, [id.clone()]);
+    assert_eq!(
+        store.get_work_item(&id).unwrap().status,
+        WorkItemStatus::HandedOver
+    );
+
+    // Without evidence there is nothing ready to forward, and the user may keep the task here.
+    let id = orch.enqueue_issue(issue(2)).await.unwrap().id;
+    wait_for_status(&store, &id, WorkItemStatus::PausedForDecision, 30).await;
+    let blocker = store.list_blockers(&id, true).unwrap().remove(0);
+    assert_eq!(blocker.local_key, "blk-external-handling");
+    orch.submit_decisions(&id, pick(&blocker.id, "opt-continue"))
+        .await
+        .unwrap();
+    let paused = wait_for_status(&store, &id, WorkItemStatus::PausedForDecision, 30).await;
+    assert_eq!(paused.current_stage.as_deref(), Some("plan"));
 }

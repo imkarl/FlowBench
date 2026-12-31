@@ -1,4 +1,4 @@
-import type { StageKind, StageRun } from '../types';
+import type { ExternalAssist, StageKind, StageRun } from '../types';
 
 /*
  * Conclusions each stage leaves behind. They are written by agents and every field is optional on
@@ -6,6 +6,9 @@ import type { StageKind, StageRun } from '../types';
  */
 
 export interface AnalysisHandoff {
+  decision?: string;
+  /** What to forward when the decision is `out_of_scope`. */
+  external_handling?: Partial<ExternalAssist> | null;
   summary?: string;
   root_cause?: string;
   recommended_approach?: string;

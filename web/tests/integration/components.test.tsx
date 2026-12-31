@@ -316,6 +316,37 @@ describe('Workbench Components', () => {
     expect(screen.getByRole('button', { name: '等待外部回复…' })).toBeInTheDocument();
   });
 
+  it('leads to the handover when everything is left to someone outside', () => {
+    const [first, second] = SAMPLE_BLOCKER.options;
+    const blocker = (stage: string): DecisionBlocker => ({
+      ...SAMPLE_BLOCKER,
+      stage,
+      options: [
+        {
+          ...first!,
+          external_assist: {
+            party: '社区后台团队',
+            request: '发布页增加展示端选择',
+            evidence: '发布页没有展示端选项',
+            done_when: '发布时可以选择展示端',
+            closes_task: true,
+          },
+        },
+        second!,
+      ],
+    });
+    const panel = (stage: string) => (
+      <BlockerDecisionPanel blockers={[blocker(stage)]} isSubmitting={false} onSubmit={vi.fn()} />
+    );
+    const { rerender } = render(panel('analysis'));
+    expect(screen.getByText('完全由外部处理：社区后台团队')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '采纳并转交' })).toBeInTheDocument();
+
+    // Once code may have been changed the task waits instead.
+    rerender(panel('implement'));
+    expect(screen.getByRole('button', { name: '采纳并等待协助' })).toBeInTheDocument();
+  });
+
   it('fits images to the fixed preview stage and handles Safari gesture and keyboard zoom in ImagePreviewModal', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

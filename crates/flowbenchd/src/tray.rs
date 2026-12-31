@@ -45,6 +45,10 @@ pub fn build_tray_snapshot(state: &AppState) -> TraySnapshotData {
         .iter()
         .filter(|i| i.status == WorkItemStatus::WaitingExternal)
         .count();
+    let external_handling = items
+        .iter()
+        .filter(|i| i.status == WorkItemStatus::ExternalHandling)
+        .count();
     let waiting_quota = items
         .iter()
         .filter(|i| i.status == WorkItemStatus::WaitingQuota)
@@ -73,6 +77,9 @@ pub fn build_tray_snapshot(state: &AppState) -> TraySnapshotData {
     }
     if waiting_external > 0 {
         parts.push(format!("等待回复 {waiting_external}"));
+    }
+    if external_handling > 0 {
+        parts.push(format!("待转交 {external_handling}"));
     }
     if waiting_quota > 0 {
         parts.push(format!("等待限额 {waiting_quota}"));

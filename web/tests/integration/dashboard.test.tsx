@@ -672,7 +672,7 @@ describe('DashboardPage', () => {
     vi.unstubAllGlobals();
   });
 
-  it('lists waiting_external items as shelved in DashboardPage with a resume action', async () => {
+  it('lists waiting_external items as shelved in DashboardPage and takes the reply they wait for', async () => {
     const user = userEvent.setup();
     const waitingItem: WorkItem = {
       id: 'repo1#18',
@@ -703,8 +703,40 @@ describe('DashboardPage', () => {
       updated_at: '2026-12-29T06:05:00Z',
     };
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const replies: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.includes('/api/v1/work-items/repo1%2318')) {
+        if (url.endsWith('/retry')) replies.push(JSON.parse(String(init?.body)));
+        const detail = {
+          work_item: waitingItem,
+          repository: null,
+          stage_runs: [],
+          blockers: [
+            {
+              ...SAMPLE_BLOCKER,
+              status: 'resolved',
+              selected_option_id: SAMPLE_BLOCKER.options[0]!.id,
+              options: [
+                {
+                  ...SAMPLE_BLOCKER.options[0]!,
+                  external_assist: {
+                    party: 'QA 团队',
+                    request: '用最新包复测导出',
+                    evidence: '旧包导出超时',
+                    done_when: '给出复测结论',
+                  },
+                },
+              ],
+            },
+          ],
+          checkpoints: [],
+        };
+        return new Response(JSON.stringify(url.endsWith('/retry') ? waitingItem : detail), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       if (url.includes('/api/v1/work-items')) {
         return new Response(JSON.stringify({ work_items: [waitingItem], scheduler_paused: false }), {
           status: 200,
@@ -735,7 +767,124 @@ describe('DashboardPage', () => {
     await user.click(screen.getByRole('tab', { name: '进行中' }));
     expect(screen.queryByText('导出任务超时确认')).not.toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: '已搁置 1' }));
-    expect(screen.getByRole('button', { name: '恢复 #18 导出任务超时确认' })).toBeEnabled();
+    // Nothing resumes the task without passing the place for the reply.
+    await user.click(screen.getByRole('button', { name: '更多操作 #18 导出任务超时确认' }));
+    expect(screen.queryByRole('menuitem', { name: '恢复' })).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    await user.click(screen.getByRole('button', { name: '填写答复 #18 导出任务超时确认' }));
+    const dialog = within(screen.getByRole('dialog', { name: '填写答复' }));
+    expect(dialog.getByText('正在等待：等待 QA 用最新包复测')).toBeInTheDocument();
+    expect(await dialog.findByText('QA 团队')).toBeInTheDocument();
+    expect(dialog.getByText(/用最新包复测导出/)).toBeInTheDocument();
+    expect(dialog.getByRole('button', { name: '直接恢复' })).toBeEnabled();
+    await user.type(dialog.getByLabelText('补充外部回复信息'), '新包已正常');
+    await user.click(dialog.getByRole('button', { name: '带上答复并恢复' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(replies).toEqual([{ feedback: '新包已正常' }]);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('hands a shelved task over from the list and moves it to the finished ones', async () => {
+    const user = userEvent.setup();
+    let status = 'external_handling';
+    const item = () => ({
+      id: 'repo1#problem-273',
+      source_kind: 'problem',
+      repo_id: 'repo1',
+      external_number: 273,
+      title: '后台发布未区分展示端',
+      body: '新建帖子时不能选择展示端',
+      author: 'local',
+      assignees: [],
+      labels: [],
+      html_url: '',
+      source_state: 'open',
+      source_updated_at: '2026-12-29T06:00:00Z',
+      status,
+      current_stage: 'analysis',
+      overall_progress: 25,
+      status_summary: '本仓库无需改动，需由「社区后台团队」处理',
+      open_blocker_count: 0,
+      fix_loop_count: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_cost_usd: 0,
+      created_at: '2026-12-29T00:00:00Z',
+      updated_at: '2026-12-29T06:05:00Z',
+    });
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/work-items/repo1%23problem-273/complete-handover')) {
+        expect(init?.method).toBe('POST');
+        status = 'handed_over';
+        return json(item());
+      }
+      if (url.endsWith('/work-items/repo1%23problem-273')) {
+        return json({
+          work_item: item(),
+          repository: null,
+          stage_runs: [
+            {
+              id: 'run-1',
+              stage: 'analysis',
+              status: 'succeeded',
+              handoff_json: {
+                decision: 'out_of_scope',
+                summary: '发布页属于社区后台，本仓库没有相关代码',
+                external_handling: {
+                  party: '社区后台团队',
+                  request: '发布页增加展示端选择',
+                  evidence: '发布页没有展示端选项',
+                  done_when: '发布时可以选择展示端',
+                },
+              },
+            },
+          ],
+          blockers: [],
+          checkpoints: [],
+        });
+      }
+      if (url.includes('/work-items')) return json({ work_items: [item()], scheduler_paused: false });
+      return json({ repositories: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ToastProvider>
+          <MemoryRouter>
+            <DashboardPage />
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(await screen.findByRole('tab', { name: '已搁置 1' }));
+    await user.click(screen.getByRole('button', { name: '转交 P-273 后台发布未区分展示端' }));
+    const dialog = within(screen.getByRole('dialog', { name: '转交任务' }));
+    expect(dialog.getByText('新建帖子时不能选择展示端')).toBeInTheDocument();
+    expect(await dialog.findByText('发布页属于社区后台，本仓库没有相关代码')).toBeInTheDocument();
+    expect(dialog.getByText('社区后台团队')).toBeInTheDocument();
+    const message = dialog.getByText(/发布页增加展示端选择/).textContent;
+    await user.click(dialog.getByRole('button', { name: '复制转交内容' }));
+    expect(await navigator.clipboard.readText()).toBe(message);
+
+    await user.click(dialog.getByRole('button', { name: '完成转交' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await user.click(await screen.findByRole('tab', { name: '已结束 1' }));
+    expect(screen.getByText('已转交')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '归档 P-273 后台发布未区分展示端' }),
+    ).toBeInTheDocument();
 
     vi.unstubAllGlobals();
   });
@@ -1194,6 +1343,7 @@ describe('DashboardPage', () => {
       '全部状态',
       '已完成 11',
       '已交付 1',
+      '已转交',
       '已取消 2',
     ]);
 

@@ -33,7 +33,7 @@ describe('external assist', () => {
       assisted({ id: 'other', stage_run_id: 'run-2', selected_option_id: 'opt-b' }),
     ]);
     expect(topics.map((t) => t.blocker.id)).toEqual(['new']);
-    expect(assistMessage(topics[0]!)).toBe(
+    expect(assistMessage(topics[0]!.blocker.title, topics[0]!.assist)).toBe(
       [
         '【官方帖缺少 Mac 归属】',
         '需要协助：\n给官方帖补齐 Mac 归属',

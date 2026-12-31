@@ -171,6 +171,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/work-items/{id}/unarchive", post(unarchive_work_item))
         .route("/work-items/{id}/decisions", post(submit_decisions))
         .route("/work-items/{id}/wait-external", post(wait_external_work_item))
+        .route("/work-items/{id}/complete-handover", post(complete_handover))
         .route("/work-items/{id}/pause", post(pause_work_item))
         .route("/work-items/{id}/resume", post(resume_work_item))
         .route("/work-items/{id}/cancel", post(cancel_work_item))
@@ -352,6 +353,10 @@ async fn get_health(State(state): State<AppState>) -> ApiResult<Value> {
         .iter()
         .filter(|i| i.status == WorkItemStatus::WaitingExternal)
         .count();
+    let external_handling_count = items
+        .iter()
+        .filter(|i| i.status == WorkItemStatus::ExternalHandling)
+        .count();
     let waiting_quota_count = items
         .iter()
         .filter(|i| i.status == WorkItemStatus::WaitingQuota)
@@ -380,6 +385,7 @@ async fn get_health(State(state): State<AppState>) -> ApiResult<Value> {
             "running": running_count,
             "paused_for_decision": blocker_count,
             "waiting_external": waiting_external_count,
+            "external_handling": external_handling_count,
             "waiting_quota": waiting_quota_count,
             "paused_by_user": paused_by_user_count,
             "awaiting_approval": awaiting_approval_count,
@@ -885,6 +891,14 @@ async fn retry_work_item(
         .orchestrator
         .retry_work_item(&id, req.start_stage, req.feedback)
         .await?;
+    Ok(Json(serde_json::to_value(updated).unwrap_or(json!({}))))
+}
+
+async fn complete_handover(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let updated = state.orchestrator.complete_handover(&id).await?;
     Ok(Json(serde_json::to_value(updated).unwrap_or(json!({}))))
 }
 

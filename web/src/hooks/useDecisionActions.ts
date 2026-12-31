@@ -25,6 +25,8 @@ export function useDecisionActions(
       settled();
       if (updated.status === 'waiting_external') {
         pushToast('success', '决策已提交，等待外部协助', '可在任务页复制协助内容');
+      } else if (updated.status === 'external_handling') {
+        pushToast('success', '决策已提交，需外部处理', '任务已移到「已搁置」，可在那里转交');
       } else {
         pushToast('success', '决策已提交', '任务会带着你的选择继续');
       }

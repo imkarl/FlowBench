@@ -11,7 +11,7 @@ type Workspaced = Pick<WorkItem, 'status' | 'workspace'>;
 
 /** The task will not use its workspace again, so anything left is only taking up space. */
 export function isLeftover(item: Workspaced): boolean {
-  return item.status === 'completed' || item.status === 'cancelled';
+  return ['completed', 'cancelled', 'handed_over'].includes(item.status);
 }
 
 /** Something is left to clean up; a lost worktree counts, because its record is still there. */

@@ -24,7 +24,9 @@ export type WorkItemStatus =
   | 'delivered'
   | 'completed'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'external_handling'
+  | 'handed_over';
 
 export type IntegrationStrategy = 'rebase' | 'merge';
 
@@ -331,10 +333,17 @@ export function formatWorkItemRef(
   return isProblemWorkItem(item) ? `P-${item.external_number}` : `#${item.external_number}`;
 }
 
+/** Finished for good, so the task can be put out of sight. */
+export const ARCHIVABLE_STATUSES = [
+  'completed',
+  'delivered',
+  'handed_over',
+] as const satisfies readonly WorkItemStatus[];
+
 export function canArchiveWorkItem(
   item: Pick<WorkItem, 'status' | 'archived_at'>,
 ): boolean {
-  return !item.archived_at && (item.status === 'completed' || item.status === 'delivered');
+  return !item.archived_at && ARCHIVABLE_STATUSES.some((status) => status === item.status);
 }
 
 export interface StageRun {
@@ -380,6 +389,8 @@ export interface ExternalAssist {
   request: string;
   evidence: string;
   done_when: string;
+  /** Nothing is left to do in this repository, so picking the option leaves only the handover to do. */
+  closes_task?: boolean;
 }
 
 export interface BlockerOption {
@@ -392,7 +403,7 @@ export interface BlockerOption {
   cons: string[];
   effort: EffortRiskLevel;
   risk: EffortRiskLevel;
-  /** Picking an option that has this suspends the task until the outside work is done. */
+  /** Picking an option that has this suspends the task until the outside work is done or handed over. */
   external_assist?: ExternalAssist | null;
 }
 
@@ -495,6 +506,7 @@ export interface HealthResponse {
     running: number;
     paused_for_decision: number;
     waiting_external?: number;
+    external_handling?: number;
     waiting_quota?: number;
     paused_by_user: number;
     awaiting_approval: number;

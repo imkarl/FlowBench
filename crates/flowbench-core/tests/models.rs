@@ -315,9 +315,19 @@ fn waiting_external_status_guards_behave_safely() {
 }
 
 #[test]
-fn archive_guard_only_allows_completed_and_delivered_statuses() {
+fn archive_guard_only_allows_finished_statuses() {
     assert!(WorkItemStatus::Completed.can_archive());
     assert!(WorkItemStatus::Delivered.can_archive());
+
+    let external = WorkItemStatus::ExternalHandling;
+    assert!(!external.can_archive(), "it still has to be handed over");
+    assert!(external.can_cancel());
+    assert!(external.can_manual_resume().is_err());
+    assert_eq!(WorkItemStatus::from_db_str(external.as_str()), external);
+    let handed_over = WorkItemStatus::HandedOver;
+    assert!(handed_over.can_archive());
+    assert!(!handed_over.can_cancel());
+    assert_eq!(WorkItemStatus::from_db_str(handed_over.as_str()), handed_over);
 
     for non_archivable in [
         WorkItemStatus::Queued,

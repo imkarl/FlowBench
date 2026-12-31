@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   Clock,
   Ellipsis,
+  Forward,
   Pause,
   Play,
   RefreshCw,
@@ -22,8 +23,10 @@ import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { DeliveryPanel, type DeliverPayload } from '../components/DeliveryPanel';
 import { DiffViewer } from '../components/DiffViewer';
 import { ExternalAssistCard, MessageToSend } from '../components/ExternalAssistCard';
+import { HandoverDetails, HandoverDialog } from '../components/HandoverDialog';
 import { ImagePreviewProvider } from '../components/ImagePreviewProvider';
 import { Menu } from '../components/Menu';
+import { ReplyForm, WaitingFor } from '../components/ReplyDialog';
 import { ResumeActions } from '../components/ResumeActions';
 import { SourceBadge } from '../components/SourceBadge';
 import { StageStepper } from '../components/StageStepper';
@@ -104,10 +107,11 @@ export function WorkItemDetailPage() {
   return <Skeleton rows={4} />;
 }
 
-const CONTROL_BUTTON: Record<PrimaryControl, { label: string; icon: LucideIcon; cls: string }> = {
+const CONTROL_BUTTON: Record<Exclude<PrimaryControl, 'reply'>, { label: string; icon: LucideIcon; cls: string }> = {
   pause: { label: '暂停', icon: Pause, cls: 'fb-btn-secondary' },
   resume: { label: '恢复', icon: Play, cls: 'fb-btn-primary' },
   retry: { label: '重新处理', icon: RotateCcw, cls: 'fb-btn-primary' },
+  handover: { label: '转交', icon: Forward, cls: 'fb-btn-primary' },
   archive: { label: '归档', icon: Archive, cls: 'fb-btn-secondary' },
   unarchive: { label: '取消归档', icon: ArchiveRestore, cls: 'fb-btn-secondary' },
 };
@@ -174,6 +178,7 @@ function TaskDetail({
     },
     onError: (e: Error) => pushToast('error', '交付失败', e.message),
   });
+  const [handingOver, setHandingOver] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const cleanupMut = useMutation({
     mutationFn: (force: boolean) => api.cleanupWorkItem(item.id, force),
@@ -195,16 +200,13 @@ function TaskDetail({
   };
 
   // The waiting panel has its own resume button, which can carry the reply along.
-  const control: PrimaryControl | null = isWaiting
-    ? null
-    : canPause(item.status)
-      ? 'pause'
-      : primaryControl(item);
-  const controlButton = control && CONTROL_BUTTON[control];
+  const control = canPause(item.status) ? 'pause' : primaryControl(item);
+  const controlButton = control && control !== 'reply' && CONTROL_BUTTON[control];
   const runControl = () => {
     if (control === 'archive') actions.archive([item]);
     else if (control === 'unarchive') actions.unarchive([item]);
-    else if (control) actions.control(item, control);
+    else if (control === 'handover') setHandingOver(true);
+    else if (control && control !== 'reply') actions.control(item, control);
   };
 
   const workspace = workspaceSummary(item);
@@ -293,6 +295,14 @@ function TaskDetail({
           )}
           {isWaitingQuota && <WaitingQuotaPanel item={item} onChanged={refresh} />}
           {(isDecision || isWaiting) && <ExternalAssistCard topics={assistTopics(blockers)} />}
+          {(item.status === 'external_handling' || item.status === 'handed_over') && (
+            <section aria-label={meta.label} className="fb-card">
+              <h2 className="border-b border-line px-5 py-3 text-sm font-semibold text-fg">
+                {meta.label}
+              </h2>
+              <HandoverDetails detail={detail} />
+            </section>
+          )}
 
           <Tabs<DetailTab>
             label="任务内容"
@@ -374,6 +384,7 @@ function TaskDetail({
         </aside>
       </div>
 
+      {handingOver && <HandoverDialog item={item} onClose={() => setHandingOver(false)} />}
       <DeleteWorkItemsDialog deletion={actions.deletion} />
       <DiscardWorkspaceDialog
         open={confirmingDiscard}
@@ -551,7 +562,6 @@ function WaitingPanel({
   onChanged: () => void;
 }) {
   const { pushToast } = useToast();
-  const [reply, setReply] = useState('');
   const isProblem = isProblemWorkItem(item);
 
   const pollMut = useMutation({
@@ -562,29 +572,11 @@ function WaitingPanel({
     },
     onError: (e: Error) => pushToast('error', '检查更新失败', e.message),
   });
-  const resumeMut = useMutation({
-    mutationFn: () => api.retryWorkItem(item.id, { feedback: reply.trim() || undefined }),
-    onSuccess: () => {
-      setReply('');
-      onChanged();
-      pushToast('success', '任务已恢复');
-    },
-    onError: (e: Error) => pushToast('error', '恢复失败', e.message),
-  });
 
   return (
     <section aria-label="等待外部回复" className="fb-card space-y-3 p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 text-[13px]">
-          <h2 className="font-semibold">
-            正在等待：{item.waiting_external_note || item.status_summary}
-          </h2>
-          <p className="mt-0.5 text-faint">
-            {isProblem
-              ? '拿到信息后，在下面补充并恢复任务。'
-              : 'Issue 有新评论或更新时会自动恢复；如果已经拿到答复，也可以在下面补充并立即恢复。'}
-          </p>
-        </div>
+        <WaitingFor item={item} />
         {!isProblem && repoId && (
           <button
             type="button"
@@ -600,24 +592,7 @@ function WaitingPanel({
       {putOffQuestions(blockers).map((b) => (
         <MessageToSend key={b.id} label="待确认的内容" text={questionMessage(b)} />
       ))}
-      <div className="flex flex-wrap items-end gap-2">
-        <textarea
-          aria-label="补充外部回复信息"
-          rows={2}
-          value={reply}
-          onChange={(e) => setReply(e.target.value)}
-          placeholder="补充答复或复测结论（可选）"
-          className="fb-input min-w-60 flex-1"
-        />
-        <button
-          type="button"
-          disabled={resumeMut.isPending}
-          onClick={() => resumeMut.mutate()}
-          className="fb-btn-primary"
-        >
-          {resumeMut.isPending ? '恢复中...' : reply.trim() ? '带上答复并恢复' : '直接恢复'}
-        </button>
-      </div>
+      <ReplyForm item={item} />
     </section>
   );
 }

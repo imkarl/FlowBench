@@ -47,6 +47,8 @@ const CLEANABLE: WorkItemStatus[] = [
   'paused_by_user',
   'failed',
   'cancelled',
+  'external_handling',
+  'handed_over',
 ];
 
 /**
@@ -54,7 +56,9 @@ const CLEANABLE: WorkItemStatus[] = [
  * refuse such a branch, so discarding the work is offered instead.
  */
 function isAbandoned({ work_item: item, integration }: WorkItemDetail): boolean {
-  if (item.status === 'cancelled' || item.status === 'failed') return true;
+  if (['cancelled', 'failed', 'external_handling', 'handed_over'].includes(item.status)) {
+    return true;
+  }
   const landed = item.status === 'completed' && Boolean(integration?.verified_head_sha);
   return Boolean(item.archived_at) && !landed;
 }

@@ -1120,6 +1120,11 @@ pub enum WorkItemStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Needs no change here: the problem has to be solved outside this repository, and the user
+    /// still has to tell whoever is responsible.
+    ExternalHandling,
+    /// The user confirmed that an `external_handling` task was handed over. Finished.
+    HandedOver,
 }
 
 impl WorkItemStatus {
@@ -1141,6 +1146,8 @@ impl WorkItemStatus {
             WorkItemStatus::Completed => "completed",
             WorkItemStatus::Failed => "failed",
             WorkItemStatus::Cancelled => "cancelled",
+            WorkItemStatus::ExternalHandling => "external_handling",
+            WorkItemStatus::HandedOver => "handed_over",
         }
     }
 
@@ -1162,6 +1169,8 @@ impl WorkItemStatus {
             "completed" => WorkItemStatus::Completed,
             "failed" => WorkItemStatus::Failed,
             "cancelled" => WorkItemStatus::Cancelled,
+            "external_handling" => WorkItemStatus::ExternalHandling,
+            "handed_over" => WorkItemStatus::HandedOver,
             _ => WorkItemStatus::Queued,
         }
     }
@@ -1250,12 +1259,19 @@ impl WorkItemStatus {
                 | WorkItemStatus::WaitingExternal
                 | WorkItemStatus::WaitingQuota
                 | WorkItemStatus::AwaitingApproval
+                | WorkItemStatus::ExternalHandling
         )
     }
 
-    /// Only work items that have finished processing (`completed` or `delivered`) can be archived.
+    /// Only work items that have finished processing (`completed`, `delivered` or
+    /// `handed_over`) can be archived.
     pub fn can_archive(&self) -> bool {
-        matches!(self, WorkItemStatus::Completed | WorkItemStatus::Delivered)
+        matches!(
+            self,
+            WorkItemStatus::Completed
+                | WorkItemStatus::Delivered
+                | WorkItemStatus::HandedOver
+        )
     }
 
     pub fn stage_for_status(&self) -> Option<StageKind> {
@@ -1551,6 +1567,19 @@ pub struct ExternalAssist {
     /// How to tell that the work is done.
     #[serde(default)]
     pub done_when: String,
+    /// The whole problem is solved outside, so picking the option leaves only the handover
+    /// to do (`external_handling`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closes_task: bool,
+}
+
+impl ExternalAssist {
+    /// Whether it can be forwarded without anyone having to fill in something first.
+    pub fn is_complete(&self) -> bool {
+        [&self.party, &self.request, &self.evidence, &self.done_when]
+            .iter()
+            .all(|text| !text.trim().is_empty())
+    }
 }
 
 /// Agents may fill in an empty object where nothing is needed; without a request there is nothing
@@ -1582,7 +1611,8 @@ pub struct BlockerOption {
     pub effort: EffortRiskLevel,
     #[serde(default)]
     pub risk: EffortRiskLevel,
-    /// Set when the option depends on work outside this repository. Picking it suspends the task.
+    /// Set when the option depends on work outside this repository. Picking it suspends the task
+    /// until then, or until it is handed over if nothing is left to do here.
     #[serde(
         default,
         deserialize_with = "deserialize_external_assist",
@@ -2164,9 +2194,19 @@ pub struct AnalysisHandoff {
     pub risks_and_edge_cases: Vec<String>,
     #[serde(default)]
     pub recommended_approach: String,
+    /// What to forward when `decision` is `out_of_scope`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_external_assist",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_handling: Option<ExternalAssist>,
     #[serde(default)]
     pub blockers: Vec<BlockerSpec>,
 }
+
+/// `AnalysisHandoff::decision` for problems that need no change in this repository.
+pub const DECISION_OUT_OF_SCOPE: &str = "out_of_scope";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileChangePlan {

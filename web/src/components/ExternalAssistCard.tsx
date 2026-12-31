@@ -22,28 +22,35 @@ export function MessageToSend({ label, text }: { label: string; text: string }) 
 }
 
 /** Who has to help from outside the repository, and what to send them. */
+export function AssistTopics({ topics }: { topics: AssistTopic[] }) {
+  return (
+    <div className="divide-y divide-line">
+      {topics.map((topic) => (
+        <div key={`${topic.blocker.id}-${topic.option.id}`} className="space-y-3 px-5 py-4">
+          <div>
+            <h3 className="text-xs text-faint">协助方</h3>
+            <p className="mt-0.5 text-sm font-medium text-fg">{topic.assist.party || '未指明'}</p>
+            <p className="mt-0.5 text-[13px] text-faint">
+              {topic.blocker.status === 'resolved' ? '已选方案' : '选择此方案时需要'}：
+              {topic.option.label}
+            </p>
+          </div>
+          <MessageToSend
+            label="发给协助方的内容"
+            text={assistMessage(topic.blocker.title, topic.assist)}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function ExternalAssistCard({ topics }: { topics: AssistTopic[] }) {
   if (topics.length === 0) return null;
   return (
     <section aria-label="外部协助" className="fb-card">
       <h2 className="border-b border-line px-5 py-3 text-sm font-semibold text-fg">外部协助</h2>
-      <div className="divide-y divide-line">
-        {topics.map((topic) => (
-          <div key={`${topic.blocker.id}-${topic.option.id}`} className="space-y-3 px-5 py-4">
-            <div>
-              <h3 className="text-xs text-faint">协助方</h3>
-              <p className="mt-0.5 text-sm font-medium text-fg">
-                {topic.assist.party || '未指明'}
-              </p>
-              <p className="mt-0.5 text-[13px] text-faint">
-                {topic.blocker.status === 'resolved' ? '已选方案' : '选择此方案时需要'}：
-                {topic.option.label}
-              </p>
-            </div>
-            <MessageToSend label="发给协助方的内容" text={assistMessage(topic)} />
-          </div>
-        ))}
-      </div>
+      <AssistTopics topics={topics} />
     </section>
   );
 }

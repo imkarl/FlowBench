@@ -238,7 +238,7 @@ function BlockerQuestion({
                 )}
                 {option.external_assist && (
                   <span className="mt-0.5 block text-[13px] text-warn">
-                    需要外部协助
+                    {option.external_assist.closes_task ? '完全由外部处理' : '需要外部协助'}
                     {option.external_assist.party && `：${option.external_assist.party}`}
                   </span>
                 )}
@@ -425,13 +425,16 @@ export function BlockerDecisionPanel({
   );
   // Naming where to continue means going on without the outside help.
   const waitsForAssist = needsAssist && resumeOverride === 'auto';
-  const submitLabel = waitsForAssist
-    ? followsAdvice
-      ? '采纳并等待协助'
-      : '确认并等待协助'
-    : followsAdvice
-      ? '采纳推荐并继续'
-      : '确认并继续';
+  // Mirrors the daemon: later stages may have changed code, so they wait instead.
+  const leavesTask = open.every(
+    (b) =>
+      ['analysis', 'plan'].includes(b.stage) &&
+      b.options.find((o) => o.id === choiceOf(b))?.external_assist?.closes_task,
+  );
+  const next = !waitsForAssist ? '继续' : leavesTask ? '转交' : '等待协助';
+  const submitLabel = followsAdvice
+    ? `采纳${waitsForAssist ? '' : '推荐'}并${next}`
+    : `确认并${next}`;
 
   const submit = () =>
     onSubmit({
@@ -474,7 +477,9 @@ export function BlockerDecisionPanel({
             onChange={(e) => setResumeOverride(e.target.value as 'auto' | ResumeTarget)}
             className="fb-select w-auto"
           >
-            <option value="auto">{needsAssist ? '等待外部协助' : '按建议继续'}</option>
+            <option value="auto">
+              {leavesTask ? '转交外部处理' : needsAssist ? '等待外部协助' : '按建议继续'}
+            </option>
             <option value="next_stage_with_decision">
               {needsAssist ? '不等待，进入下一阶段' : '进入下一阶段'}
             </option>

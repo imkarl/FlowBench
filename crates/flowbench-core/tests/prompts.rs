@@ -38,6 +38,7 @@ fn renders_all_stages_with_guardrails_and_user_decisions() {
                 request: "放宽网关超时".to_string(),
                 evidence: String::new(),
                 done_when: "网关超时不低于 30s".to_string(),
+                closes_task: false,
             }),
         }],
         recommended_option_id: Some("opt-a".to_string()),

@@ -58,7 +58,8 @@ pub const DEFAULT_GLOBAL_GUARDRAILS: &str = r#"# FlowBench Autonomous Stage Cont
    - `request`：需要对方做什么，写清背景和具体事项；
    - `evidence`：支撑请求的事实，如接口、参数、实际返回和复现步骤，严禁包含密钥、Token 等敏感信息；
    - `done_when`：可核验的完成标准。
-   选中这类方案后任务会挂起，恢复后重跑当前阶段。只靠本仓库就能完成的方案填 `null`；存在可行的纯本仓库方案时一并列出，供用户取舍。"#;
+   - `closes_task`：整件事都应由外部处理、本仓库不需要任何改动时填 `true`，选中后任务不再执行，等待用户转交；本仓库之后还要继续开发时填 `false`，选中后任务挂起，恢复后重跑当前阶段。
+   只靠本仓库就能完成的方案填 `null`；存在可行的纯本仓库方案时一并列出，供用户取舍。"#;
 
 pub const DEFAULT_ANALYSIS_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 
@@ -90,12 +91,15 @@ pub const DEFAULT_ANALYSIS_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
 1. 汇报进度 `15%`：理解诉求，分类为 `bug | feature | refactor | docs | question | invalid`。
 2. 汇报进度 `45%`：检索代码库（必要时查 git log），定位核心模块、符号与精确文件路径/行号。
 3. 汇报进度 `75%`：还原根因或需求接入点，评估边界风险；如发现信息缺失、需求歧义、重复 Issue 或不适合自动修复，按「卡点汇报契约」构造所有卡点及多方案优缺点对比（例如：追问作者 vs 按保守默认假设推进 vs 关闭标记重复）。
-4. 汇报进度 `100%`：严格输出终态 JSON。
+4. 判断问题归属：若已用代码证实问题**完全由本仓库之外的系统负责**（如其他团队的后台、服务端或上游依赖），且本仓库**不需要任何改动**，将 `decision` 填为 `out_of_scope`，`blockers` 留空，并在 `external_handling` 中填写 `party`、`request`、`evidence`、`done_when`（要求与 `external_assist` 相同），任务会跳过后续阶段并提示用户转交，不需要用户决策。`summary` 会作为转交原因展示，要写明为什么不属于本仓库。
+   - 以后可能需要的配合适配写进 `request` 或 `done_when`，不算本仓库需要改动；
+   - 以下情况不要使用 `out_of_scope`，照常建卡点或继续推进：归属无法用代码证实、本仓库也要改动、本仓库有值得用户取舍的可行方案、用户已决定在本仓库处理。
+5. 汇报进度 `100%`：严格输出终态 JSON。
 
 ## 终态输出契约（JSON Schema）
 ```json
 {
-  "decision": "proceed | paused_with_blockers | duplicate | invalid",
+  "decision": "proceed | paused_with_blockers | duplicate | invalid | out_of_scope",
   "category": "bug | feature | refactor | docs | question",
   "priority": "p0 | p1 | p2 | p3",
   "confidence": 0.85,
@@ -105,6 +109,7 @@ pub const DEFAULT_ANALYSIS_PROMPT: &str = r###"{{GLOBAL_GUARDRAILS}}
   "reproduction_steps": ["步骤1", "步骤2"],
   "risks_and_edge_cases": ["边界风险1"],
   "recommended_approach": "高层次解决方向建议",
+  "external_handling": null,
   "blockers": []
 }
 ```"###;
@@ -692,16 +697,28 @@ pub fn format_user_decisions_markdown(blockers: &[DecisionBlocker]) -> String {
 /// Returns the JSON Schema (Draft 7 compatible) used with `--json-schema` / `--output-schema`.
 /// `fix_summary_limit` is the length asked for in the description of `fix_summary`.
 pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> serde_json::Value {
+    let assist_properties = json!({
+        "party": { "type": "string", "description": "找谁协助，20 字以内" },
+        "request": { "type": "string", "description": "需要对方做什么，写清背景和具体事项" },
+        "evidence": { "type": "string", "description": "支撑请求的事实：接口、参数、实际返回、复现步骤。不含密钥、Token 等敏感信息" },
+        "done_when": { "type": "string", "description": "可核验的完成标准" }
+    });
+    let external_handling_schema = json!({
+        "type": ["object", "null"],
+        "description": "仅当 decision 为 out_of_scope 时填写，否则为 null。内容要能直接转发给对方，对方看不到本任务和本仓代码",
+        "required": ["party", "request", "evidence", "done_when"],
+        "properties": assist_properties.clone()
+    });
+    let mut option_assist_properties = assist_properties;
+    option_assist_properties["closes_task"] = json!({
+        "type": "boolean",
+        "description": "true：整件事都由外部处理，本仓库不需要任何改动，选中后任务不再执行，等待用户转交。false：外部完成后本仓库还要继续，选中后任务挂起"
+    });
     let external_assist_schema = json!({
         "type": ["object", "null"],
         "description": "仅当方案必须先由本仓库之外的人完成工作才能落地时填写，否则为 null。内容要能直接转发给对方，对方看不到本任务和本仓代码",
         "required": ["party", "request", "evidence", "done_when"],
-        "properties": {
-            "party": { "type": "string", "description": "找谁协助，20 字以内" },
-            "request": { "type": "string", "description": "需要对方做什么，写清背景和具体事项" },
-            "evidence": { "type": "string", "description": "支撑请求的事实：接口、参数、实际返回、复现步骤。不含密钥、Token 等敏感信息" },
-            "done_when": { "type": "string", "description": "可核验的完成标准" }
-        }
+        "properties": option_assist_properties
     });
     let blocker_schema = json!({
         "type": "array",
@@ -750,7 +767,11 @@ pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> ser
             "type": "object",
             "required": ["decision", "category", "priority", "summary", "root_cause", "affected_files", "blockers"],
             "properties": {
-                "decision": { "type": "string", "enum": ["proceed", "paused_with_blockers", "duplicate", "invalid"] },
+                "decision": {
+                    "type": "string",
+                    "enum": ["proceed", "paused_with_blockers", "duplicate", "invalid", "out_of_scope"],
+                    "description": "out_of_scope：已用代码证实问题完全由本仓库之外的系统负责，且本仓库不需要任何改动。此时 blockers 留空并填写 external_handling，任务不再执行后续阶段，等待用户转交；归属不确定或本仓库有可行方案时不要使用"
+                },
                 "category": { "type": "string" },
                 "priority": { "type": "string" },
                 "confidence": { "type": "number" },
@@ -760,6 +781,7 @@ pub fn stage_output_json_schema(stage: StageKind, fix_summary_limit: u32) -> ser
                 "reproduction_steps": { "type": "array", "items": { "type": "string" } },
                 "risks_and_edge_cases": { "type": "array", "items": { "type": "string" } },
                 "recommended_approach": { "type": "string" },
+                "external_handling": external_handling_schema,
                 "blockers": blocker_schema
             }
         }),
@@ -951,7 +973,14 @@ pub fn validate_stage_handoff(stage: StageKind, val: &serde_json::Value) -> bool
         StageKind::Analysis => {
             matches!(
                 obj.get("decision").and_then(serde_json::Value::as_str),
-                Some("proceed" | "paused_with_blockers" | "duplicate" | "invalid" | "needs_info")
+                Some(
+                    "proceed"
+                        | "paused_with_blockers"
+                        | "duplicate"
+                        | "invalid"
+                        | "needs_info"
+                        | "out_of_scope"
+                )
             ) && has_str("category")
                 && has_str("priority")
                 && has_str("summary")

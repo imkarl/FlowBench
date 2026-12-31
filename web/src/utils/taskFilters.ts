@@ -1,4 +1,5 @@
 import {
+  ARCHIVABLE_STATUSES,
   isProblemWorkItem,
   isSheetWorkItem,
   type StageKind,
@@ -99,8 +100,7 @@ export const TASK_LISTS = {
   },
   archived: {
     label: '已归档',
-    // Only these can be archived, see `canArchiveWorkItem`.
-    statuses: ['completed', 'delivered'],
+    statuses: ARCHIVABLE_STATUSES,
     statusControl: 'counted-select',
     filters: ['source', 'repo', 'date'],
     sorts: ['created', 'updated', 'title'],

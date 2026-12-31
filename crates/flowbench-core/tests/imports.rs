@@ -517,6 +517,8 @@ fn only_known_status_values_may_be_replaced() {
         WorkItemStatus::Delivered,
         WorkItemStatus::Failed,
         WorkItemStatus::Cancelled,
+        WorkItemStatus::ExternalHandling,
+        WorkItemStatus::HandedOver,
     ] {
         assert_eq!(phase(status), None, "{status:?}");
     }

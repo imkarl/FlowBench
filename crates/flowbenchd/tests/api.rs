@@ -873,6 +873,18 @@ async fn wait_external_endpoint_and_health_counts_work() {
     .await;
     assert_eq!(resp2.status(), StatusCode::CONFLICT);
 
+    // A handover can only be confirmed for tasks that are to be handed over
+    let hand_over = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/work-items/{encoded}/complete-handover"))
+            .header(header::HOST, "127.0.0.1:1024")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let refused = send_req(&app, hand_over()).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+
     // Health endpoint exposes waiting_external count without inflating paused_for_decision
     let health_resp = send_req(
         &app,

@@ -19,6 +19,7 @@ import {
 import { api } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DecisionDialog } from '../components/DecisionDialog';
+import { HandoverDialog } from '../components/HandoverDialog';
 import { DeleteWorkItemsDialog } from '../components/DeleteWorkItemsDialog';
 import { Menu } from '../components/Menu';
 import { useNewTask } from '../components/newTaskContext';
@@ -26,6 +27,7 @@ import { Pagination } from '../components/Pagination';
 import { AgentCooldownBanner } from '../components/pipeline/AgentCooldownBanner';
 import { SearchInput } from '../components/SearchInput';
 import { TaskListControls } from '../components/TaskListControls';
+import { ReplyDialog } from '../components/ReplyDialog';
 import { TaskRow } from '../components/TaskRow';
 import { useToast } from '../components/ToastProvider';
 import { EmptyState, Skeleton, Tabs } from '../components/ui';
@@ -95,6 +97,8 @@ export function DashboardPage() {
   const [confirmAction, setConfirmAction] = useState<SchedulerConfirmAction | null>(null);
   // Held here, not in the row: live updates may move the row to another page while deciding.
   const [deciding, setDeciding] = useState<WorkItem | null>(null);
+  const [handingOver, setHandingOver] = useState<WorkItem | null>(null);
+  const [replying, setReplying] = useState<WorkItem | null>(null);
   const actions = useWorkItemActions();
 
   const active = useQuery({
@@ -485,6 +489,8 @@ export function DashboardPage() {
                 selecting={selecting}
                 onToggleSelect={() => toggleSelect(item)}
                 onDecide={() => setDeciding(item)}
+                onHandOver={() => setHandingOver(item)}
+                onReply={() => setReplying(item)}
                 actions={actions}
               />
             ))}
@@ -585,6 +591,16 @@ export function DashboardPage() {
         </div>
       )}
 
+      {replying && (
+        <ReplyDialog key={replying.id} item={replying} onClose={() => setReplying(null)} />
+      )}
+      {handingOver && (
+        <HandoverDialog
+          key={handingOver.id}
+          item={handingOver}
+          onClose={() => setHandingOver(null)}
+        />
+      )}
       {deciding && (
         <DecisionDialog key={deciding.id} item={deciding} onClose={() => setDeciding(null)} />
       )}

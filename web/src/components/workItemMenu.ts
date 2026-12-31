@@ -15,14 +15,17 @@ import { canArchiveWorkItem, isProblemWorkItem, type WorkItem } from '../types';
 import { canCancel, canPause, canResume, canRetry } from '../utils/workItem';
 import type { MenuEntry } from './Menu';
 
-export type PrimaryControl = 'pause' | 'resume' | 'retry' | 'archive' | 'unarchive';
+export type PrimaryControl = 'pause' | 'resume' | 'retry' | 'reply' | 'handover' | 'archive' | 'unarchive';
 
 /** The state change most likely wanted next, shown as a button beside the menu. */
 export function primaryControl(item: WorkItem): PrimaryControl | null {
   if (item.archived_at) return 'unarchive';
-  if (canRetry(item.status)) return 'retry';
-  if (canResume(item.status)) return 'resume';
+  if (item.status === 'external_handling') return 'handover';
   if (canArchiveWorkItem(item)) return 'archive';
+  if (canRetry(item.status)) return 'retry';
+  // Resuming without the reply mostly leads to the same question again.
+  if (item.status === 'waiting_external') return 'reply';
+  if (canResume(item.status)) return 'resume';
   return null;
 }
 
@@ -41,7 +44,7 @@ export function workItemMenu(
       icon: Pause,
       onSelect: () => actions.control(item, 'pause'),
     },
-    shown !== 'resume' && canResume(item.status) && {
+    shown !== 'resume' && shown !== 'reply' && canResume(item.status) && {
       label: '恢复',
       icon: Play,
       onSelect: () => actions.control(item, 'resume'),

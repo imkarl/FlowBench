@@ -6,6 +6,7 @@ import {
   CircleX,
   Clock,
   Eye,
+  Forward,
   LoaderCircle,
   PauseCircle,
   type LucideIcon,
@@ -42,6 +43,8 @@ export const STATUS_META: Record<
   delivered: { label: '已交付', tone: 'neutral', icon: CheckCircle2 },
   completed: { label: '已完成', tone: 'neutral', icon: CheckCircle2 },
   cancelled: { label: '已取消', tone: 'neutral', icon: Ban },
+  external_handling: { label: '需外部处理', tone: 'warn', icon: Forward },
+  handed_over: { label: '已转交', tone: 'neutral', icon: CheckCircle2 },
 };
 
 export type WorkItemGroup = 'attention' | 'active' | 'shelved' | 'done';
@@ -64,6 +67,7 @@ export const ATTENTION_STATUSES = [
 export const DONE_STATUSES = [
   'completed',
   'delivered',
+  'handed_over',
   'cancelled',
 ] as const satisfies readonly WorkItemStatus[];
 
@@ -96,10 +100,12 @@ export function groupOf(status: WorkItemStatus): WorkItemGroup {
       return 'attention';
     case 'paused_by_user':
     case 'waiting_external':
+    case 'external_handling':
       return 'shelved';
     case 'delivered':
     case 'completed':
     case 'cancelled':
+    case 'handed_over':
       return 'done';
     default:
       return 'active';
@@ -119,11 +125,11 @@ export function canResume(status: WorkItemStatus): boolean {
 }
 
 export function canCancel(status: WorkItemStatus): boolean {
-  return !['delivered', 'completed', 'failed', 'cancelled'].includes(status);
+  return ![...DONE_STATUSES, 'failed'].includes(status);
 }
 
 export function canRetry(status: WorkItemStatus): boolean {
-  return status === 'failed' || status === 'cancelled';
+  return ['failed', 'cancelled', 'external_handling', 'handed_over'].includes(status);
 }
 
 export function workItemPath(id: string): string {
@@ -174,6 +180,7 @@ export function resolveStages(
         case 'running':
           return 'running';
         case 'paused_with_blockers':
+          if (status === 'external_handling' || status === 'handed_over') return 'done';
           return status === 'waiting_external' ? 'paused' : 'blocked';
         case 'interrupted':
           return currentStage === stage && status === 'queued' ? 'pending' : 'paused';
@@ -194,6 +201,9 @@ export function resolveStages(
     if (status === 'integrating' && stage !== 'integrate') return 'done';
     if (currentStage === stage) {
       switch (status) {
+        case 'external_handling':
+        case 'handed_over':
+          return 'done';
         case 'paused_for_decision':
           return 'blocked';
         case 'paused_by_user':

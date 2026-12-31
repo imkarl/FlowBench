@@ -694,7 +694,7 @@ impl Store {
                      WHEN status IN ('preparing','analyzing','planning','implementing','verifying','integrating') THEN 1
                      WHEN status IN ('queued','waiting_quota') THEN 2
                      WHEN status = 'awaiting_approval' THEN 3
-                     WHEN status = 'waiting_external' THEN 4
+                     WHEN status IN ('waiting_external','external_handling') THEN 4
                      WHEN status = 'paused_by_user' THEN 5
                      ELSE 6 END,
                 updated_at DESC",
@@ -709,7 +709,7 @@ impl Store {
                      WHEN status IN ('preparing','analyzing','planning','implementing','verifying','integrating') THEN 1
                      WHEN status IN ('queued','waiting_quota') THEN 2
                      WHEN status = 'awaiting_approval' THEN 3
-                     WHEN status = 'waiting_external' THEN 4
+                     WHEN status IN ('waiting_external','external_handling') THEN 4
                      WHEN status = 'paused_by_user' THEN 5
                      ELSE 6 END,
                 updated_at DESC",
@@ -1000,7 +1000,7 @@ impl Store {
                 "UPDATE work_items SET
                     status = ?2,
                     current_stage = ?3,
-                    archived_at = CASE WHEN ?2 IN ('completed', 'delivered') THEN archived_at ELSE NULL END,
+                    archived_at = CASE WHEN ?2 IN ('completed', 'delivered', 'handed_over') THEN archived_at ELSE NULL END,
                     waiting_external_since = NULL,
                     waiting_external_note = NULL,
                     waiting_external_baseline_updated_at = NULL,
@@ -1578,7 +1578,7 @@ impl Store {
         self.get_work_item(id)
     }
 
-    /// Archives a completed or delivered work item so it moves into the archive list
+    /// Archives a finished work item so it moves into the archive list
     /// and no longer appears in the console task list.
     pub fn mark_work_item_archived(&self, id: &str) -> StoreResult<WorkItem> {
         let item = self.get_work_item(id)?;
@@ -1602,7 +1602,7 @@ impl Store {
     }
 
     /// Unarchives an archived work item, returning it to the console task list while keeping
-    /// its completion status (`completed` / `delivered`) intact.
+    /// its status intact.
     pub fn mark_work_item_unarchived(&self, id: &str) -> StoreResult<WorkItem> {
         let item = self.get_work_item(id)?;
         if item.archived_at.is_none() {
@@ -1618,7 +1618,7 @@ impl Store {
         self.get_work_item(id)
     }
 
-    /// Archives multiple completed/delivered work items in a single transaction.
+    /// Archives multiple finished work items in a single transaction.
     /// Returns `(archived_items, skipped_ids, not_found_ids)`.
     pub fn archive_work_items(
         &self,

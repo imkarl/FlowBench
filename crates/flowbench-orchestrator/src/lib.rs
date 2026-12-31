@@ -14,22 +14,23 @@ use flowbench_agent::{
     write_worktree_handoff_transcript,
 };
 use flowbench_core::{
-    AgentCooldown, AgentKind, BatchActionResult, BatchArchiveResult, BatchDeleteResult,
-    BatchUnarchiveResult, BlockerCategory, BlockerOption, BlockerSeverity, BlockerSpec,
-    CheckpointKind, CheckpointSource, CreateProblemRequest, DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD,
-    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, DecisionBlocker, EffortRiskLevel, FlowBenchEvent,
-    FlowBenchPaths, HandoffContext, InitialSyncMode, IntegrateHandoff, IntegrationContext,
-    IntegrationStrategy, IssueContext, MidStageWorkspaceSnapshot, Notification, NotificationKind,
-    NotificationSeverity, PermissionMode, PolicyContext, PriorAttemptHandoff, ProgressPayload,
-    PromptRenderContext, RepoContext, ResumeTarget, SessionStrategy, StageAgentSpec, StageKind,
-    StageRunStatus, SubmitDecisionsRequest, UploadGcReport, VerifyHandoff, WaitExternalRequest,
-    WorkItem, WorkItemCleanupResult, WorkItemIntegration, WorkItemStatus, WorkspaceContext,
-    compute_overall_progress, derive_problem_title,
-    extract_referenced_upload_names_with_canonical, format_user_decisions_markdown,
-    is_valid_stored_image_name, make_branch_name_for_source, new_id, plan_auto_resolved_blockers,
-    prepare_worktree_attachments, remove_uploaded_image_if_safe, render_auto_continue_prompt,
-    render_auto_finalize_prompt, render_rate_limit_handoff_section, render_stage_prompt,
-    resolve_commit_conventions, spec_candidate_key, stage_output_json_schema, upload_file_age,
+    AgentCooldown, AgentKind, AnalysisHandoff, BatchActionResult, BatchArchiveResult,
+    BatchDeleteResult, BatchUnarchiveResult, BlockerCategory, BlockerOption, BlockerSeverity,
+    BlockerSpec, CheckpointKind, CheckpointSource, CreateProblemRequest,
+    DEFAULT_ORPHAN_UPLOAD_GRACE_PERIOD, DECISION_OUT_OF_SCOPE, DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+    DecisionBlocker, EffortRiskLevel, FlowBenchEvent, FlowBenchPaths, HandoffContext,
+    InitialSyncMode, IntegrateHandoff, IntegrationContext, IntegrationStrategy, IssueContext,
+    MidStageWorkspaceSnapshot, Notification, NotificationKind, NotificationSeverity, PermissionMode,
+    PolicyContext, PriorAttemptHandoff, ProgressPayload, PromptRenderContext, RepoContext,
+    ResumeTarget, SessionStrategy, StageAgentSpec, StageKind, StageRunStatus,
+    SubmitDecisionsRequest, UploadGcReport, VerifyHandoff, WaitExternalRequest, WorkItem,
+    WorkItemCleanupResult, WorkItemIntegration, WorkItemStatus, WorkspaceContext,
+    compute_overall_progress, derive_problem_title, extract_referenced_upload_names_with_canonical,
+    format_user_decisions_markdown, is_valid_stored_image_name, make_branch_name_for_source, new_id,
+    plan_auto_resolved_blockers, prepare_worktree_attachments, remove_uploaded_image_if_safe,
+    render_auto_continue_prompt, render_auto_finalize_prompt, render_rate_limit_handoff_section,
+    render_stage_prompt, resolve_commit_conventions, spec_candidate_key, stage_output_json_schema,
+    upload_file_age,
 };
 use flowbench_git::{
     CommitInfo, ExternalMergeCheck, LandOutcome, WorktreeDiff, abort_worktree_integration,
@@ -69,6 +70,8 @@ pub struct WorkItemCommits {
 const MAX_REPLAY_EVENTS: usize = 500;
 const MAX_AUTO_INTEGRATE_BRANCH_MOVED_RETRIES: u32 = 5;
 /// Added to a decision whose option needs outside help when the user goes on without waiting.
+/// Starts the summary of tasks that have to be handed over.
+const NO_CHANGE_NEEDED: &str = "本仓库无需改动，";
 const SKIP_ASSIST_NOTE: &str = "不等待外部协助，直接继续";
 
 /// Local-time schedule for daily orphan upload GC (05:00).
@@ -1300,7 +1303,10 @@ impl Orchestrator {
         let item = if !created_new
             && matches!(
                 item.status,
-                WorkItemStatus::Cancelled | WorkItemStatus::Failed
+                WorkItemStatus::Cancelled
+                    | WorkItemStatus::Failed
+                    | WorkItemStatus::ExternalHandling
+                    | WorkItemStatus::HandedOver
             ) {
             self.store
                 .mark_work_item_retry(&item.id, None, "已手动触发重新处理")?
@@ -2404,6 +2410,12 @@ impl Orchestrator {
                 )
                 .await?;
                 match merge_check {
+                    // Nothing was fixed here, so an unchanged branch does not make it completed.
+                    ExternalMergeCheck::MergedIntoDefault { .. }
+                        if matches!(
+                            item.status,
+                            WorkItemStatus::ExternalHandling | WorkItemStatus::HandedOver
+                        ) => {}
                     ExternalMergeCheck::MergedIntoDefault {
                         target_ref,
                         branch_tip_sha,
@@ -2978,7 +2990,7 @@ impl Orchestrator {
                 .iter()
                 .filter_map(|b| b.stage_run_id.as_deref())
                 .collect();
-            let assists: Vec<String> = all_after
+            let decided: Vec<&DecisionBlocker> = all_after
                 .iter()
                 .filter(|b| {
                     resolved_in_batch.iter().any(|r| r.id == b.id)
@@ -2986,6 +2998,15 @@ impl Orchestrator {
                             .as_deref()
                             .is_some_and(|run| run_ids.contains(&run))
                 })
+                .collect();
+            // Later stages may have changed code already, which must not be dropped silently.
+            let closes = matches!(blocker_stage, StageKind::Analysis | StageKind::Plan)
+                && decided.iter().all(|b| {
+                    b.external_assist_of(b.selected_option_id.as_deref())
+                        .is_some_and(|assist| assist.closes_task)
+                });
+            let assists: Vec<String> = decided
+                .iter()
                 .filter_map(|b| {
                     let assist = b.external_assist_of(b.selected_option_id.as_deref())?;
                     let party = assist.party.trim();
@@ -3004,6 +3025,16 @@ impl Orchestrator {
                         .clear_work_item_integration_verified_sha(work_item_id);
                 }
                 let note = assists.join("；");
+                if closes {
+                    return self.enter_external_handling(
+                        work_item_id,
+                        None,
+                        blocker_stage,
+                        CheckpointSource::User,
+                        item.overall_progress,
+                        &format!("{NO_CHANGE_NEEDED}需外部处理：{note}"),
+                    );
+                }
                 let summary = if item.is_github_issue() {
                     format!("已挂起等待外部协助（检测到 Issue 新动态后自动唤醒）：{note}")
                 } else {
@@ -3415,6 +3446,93 @@ impl Orchestrator {
             Some(updated.overall_progress),
             checkpoint_title,
             Some(checkpoint_detail),
+        )?;
+        self.emit_event(
+            "checkpoint_created",
+            Some(work_item_id),
+            None,
+            serde_json::to_value(&cp).unwrap_or(json!({})),
+        );
+        self.emit_event(
+            "work_item_updated",
+            Some(work_item_id),
+            None,
+            serde_json::to_value(&updated).unwrap_or(json!({})),
+        );
+        Ok(updated)
+    }
+
+    /// Stops a task whose problem has to be solved outside this repository, until the user has
+    /// handed it over.
+    fn enter_external_handling(
+        &self,
+        work_item_id: &str,
+        stage_run_id: Option<&str>,
+        stage: StageKind,
+        source: CheckpointSource,
+        overall_progress: i32,
+        summary: &str,
+    ) -> OrchResult<WorkItem> {
+        let updated = self.store.update_work_item_state(
+            work_item_id,
+            WorkItemStatus::ExternalHandling,
+            Some(stage.as_str()),
+            overall_progress,
+            summary,
+        )?;
+        let cp = self.store.add_checkpoint(
+            work_item_id,
+            stage_run_id,
+            source,
+            CheckpointKind::StateChange,
+            Some(overall_progress),
+            "需外部处理，等待转交",
+            Some(summary),
+        )?;
+        self.emit_event(
+            "checkpoint_created",
+            Some(work_item_id),
+            stage_run_id,
+            serde_json::to_value(&cp).unwrap_or(json!({})),
+        );
+        self.emit_event(
+            "work_item_updated",
+            Some(work_item_id),
+            stage_run_id,
+            serde_json::to_value(&updated).unwrap_or(json!({})),
+        );
+        Ok(updated)
+    }
+
+    /// Finishes an `external_handling` task once the user has told whoever is responsible.
+    pub async fn complete_handover(&self, work_item_id: &str) -> OrchResult<WorkItem> {
+        let item = self.store.get_work_item(work_item_id)?;
+        if item.status != WorkItemStatus::ExternalHandling {
+            return Err(OrchestratorError::Conflict(format!(
+                "work item {} is in status '{}', not 'external_handling'",
+                work_item_id,
+                item.status.as_str()
+            )));
+        }
+        let what = item
+            .status_summary
+            .strip_prefix(NO_CHANGE_NEEDED)
+            .unwrap_or(&item.status_summary);
+        let updated = self.store.update_work_item_state(
+            work_item_id,
+            WorkItemStatus::HandedOver,
+            item.current_stage.as_deref(),
+            item.overall_progress,
+            &format!("已完成转交，{what}"),
+        )?;
+        let cp = self.store.add_checkpoint(
+            work_item_id,
+            None,
+            CheckpointSource::User,
+            CheckpointKind::StateChange,
+            Some(updated.overall_progress),
+            "已完成转交",
+            Some(what),
         )?;
         self.emit_event(
             "checkpoint_created",
@@ -6319,6 +6437,76 @@ impl Orchestrator {
                         serde_json::to_value(&sr).unwrap_or(json!({})),
                     );
 
+                    if stage == StageKind::Analysis
+                        && output_val.get("decision").and_then(Value::as_str)
+                            == Some(DECISION_OUT_OF_SCOPE)
+                    {
+                        if *stop_rx.borrow() != StopReason::None {
+                            return Ok(());
+                        }
+                        let analysis: AnalysisHandoff =
+                            serde_json::from_value(output_val.clone()).unwrap_or_default();
+                        let overall = compute_overall_progress(
+                            &pipeline,
+                            true,
+                            &completed_stages,
+                            Some(stage),
+                            100,
+                        );
+                        // Processing the task again means the user did not agree the first time.
+                        let concluded_before =
+                            self.store.list_stage_runs(work_item_id)?.iter().any(|r| {
+                                r.id != run_id
+                                    && r.handoff_json
+                                        .as_ref()
+                                        .and_then(|h| h.get("decision"))
+                                        .and_then(Value::as_str)
+                                        == Some(DECISION_OUT_OF_SCOPE)
+                            }) || self.store.list_blockers(work_item_id, false)?.iter().any(|b| {
+                                b.external_assist_of(b.selected_option_id.as_deref())
+                                    .is_some_and(|assist| assist.closes_task)
+                            });
+                        let assist = analysis
+                            .external_handling
+                            .as_ref()
+                            .filter(|assist| assist.is_complete());
+                        let Some(assist) = assist
+                            .filter(|_| !stage_cfg.require_approval_gate && !concluded_before)
+                        else {
+                            self.enter_paused_for_decision(
+                                work_item_id,
+                                Some(&run_id),
+                                stage.as_str(),
+                                overall,
+                                &[synthesize_external_handling_blocker(&analysis)],
+                                "分析认为问题不属于本仓库，等待确认",
+                            )?;
+                            return Ok(());
+                        };
+                        let party = assist.party.trim();
+                        let updated = self.enter_external_handling(
+                            work_item_id,
+                            Some(&run_id),
+                            stage,
+                            CheckpointSource::Orchestrator,
+                            overall,
+                            &format!("{NO_CHANGE_NEEDED}需由「{party}」处理"),
+                        )?;
+                        self.record_work_item_notification(
+                            &updated,
+                            Some(&repo),
+                            NotificationKind::BlockerRaised,
+                            NotificationSeverity::Warning,
+                            format!("任务需外部处理，等待转交 · {}", updated.display_ref()),
+                            format!(
+                                "{} — {NO_CHANGE_NEEDED}请转交给「{party}」",
+                                updated.title
+                            ),
+                            Some(stage.as_str()),
+                        );
+                        return Ok(());
+                    }
+
                     // Optional manual approval gate after stage completion
                     if stage_cfg.require_approval_gate {
                         let gate = synthesize_approval_gate_blocker(stage, &output_val);
@@ -7739,6 +7927,57 @@ fn synthesize_runtime_blocker(
                 cons: vec!["需要人工终端操作".to_string()],
                 effort: EffortRiskLevel::Medium,
                 risk: EffortRiskLevel::Low,
+                external_assist: None,
+            },
+        ],
+        allow_custom_input: true,
+    }
+}
+
+/// Asks whether a task is `external_handling` when that must not happen by itself.
+fn synthesize_external_handling_blocker(analysis: &AnalysisHandoff) -> BlockerSpec {
+    let mut assist = analysis.external_handling.clone().unwrap_or_default();
+    if assist.request.trim().is_empty() {
+        // An option without a request would not count as outside help.
+        assist.request = format!("请协助处理以下问题：{}", analysis.summary.trim());
+    }
+    assist.closes_task = true;
+    BlockerSpec {
+        id: "blk-external-handling".to_string(),
+        category: BlockerCategory::Architecture,
+        severity: BlockerSeverity::ConfirmationRequired,
+        title: "确认问题是否应由外部处理".to_string(),
+        brief: "分析认为这个问题不属于本仓库，本仓库不需要改动。请确认是转交外部处理，还是继续在本仓库处理。"
+            .to_string(),
+        context: format!("{}\n\n{}", analysis.summary, analysis.root_cause)
+            .trim()
+            .to_string(),
+        impact: "转交后不会再执行后续阶段，需要时可以重新处理。".to_string(),
+        resume_target: ResumeTarget::NextStageWithDecision,
+        recommended_option_id: Some("opt-external".to_string()),
+        recommendation_reason: Some("分析没有发现本仓库需要改动的地方。".to_string()),
+        options: vec![
+            BlockerOption {
+                id: "opt-external".to_string(),
+                label: "转交外部处理".to_string(),
+                effect: "任务搁置，由你把内容发给对方后确认完成转交。".to_string(),
+                description: "本仓库不改动代码，任务标记为需外部处理。".to_string(),
+                pros: vec!["不产生无意义的改动".to_string()],
+                cons: vec!["需要人工联系对方并跟进".to_string()],
+                effort: EffortRiskLevel::Low,
+                risk: EffortRiskLevel::Low,
+                external_assist: Some(assist),
+            },
+            BlockerOption {
+                id: "opt-continue".to_string(),
+                label: "继续在本仓库处理".to_string(),
+                effect: "进入规划阶段，请在补充说明中写明要改什么。".to_string(),
+                description: "用户确认本仓库需要改动，按用户的补充说明制定方案，不要再以不属于本仓库为由结束。"
+                    .to_string(),
+                pros: vec!["可以在本仓库先行适配".to_string()],
+                cons: vec!["可能无法解决根本问题".to_string()],
+                effort: EffortRiskLevel::Medium,
+                risk: EffortRiskLevel::Medium,
                 external_assist: None,
             },
         ],
